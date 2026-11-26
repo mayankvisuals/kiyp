@@ -1,0 +1,55 @@
+{
+  "project_info": {
+    "project_number": "778066143202",
+    "project_id": "kiyp-de41b",
+    "storage_bucket": "kiyp-de41b.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:778066143202:android:28eb64a1e89876e37cfbbb",
+        "android_client_info": {
+          "package_name": "com.kiyp.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "778066143202-7uibjinc563e1pv916pe01f2letgvsq9.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.kiyp.app",
+            "certificate_hash": "a8c885cdeded73ce3c8124430db40fd9675a2aae"
+          }
+        },
+        {
+          "client_id": "778066143202-q74mobf4hnh6ujrq9fn2ndtpmhoah29f.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.kiyp.app",
+            "certificate_hash": "b10c7a57c4720fa1bdacb30a58555a2c2deb3c21"
+          }
+        },
+        {
+          "client_id": "778066143202-lhbqq6cu4hkh0i2a7mkid8trsrjuj10j.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBWbbOlcXkv5fCMWyY6wBhkQaCXQq3PhbU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "778066143202-lhbqq6cu4hkh0i2a7mkid8trsrjuj10j.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

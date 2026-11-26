@@ -1,0 +1,38 @@
+# Gradle & Build Files
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+*.ap_
+
+# Local Configuration
+local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Signing Keys & Credentials
+*.jks
+*.keystore
+*.p12
+*.key
+signing.properties
+
+# Local Tools & Android SDK
+tools/
+tools/**
+
+# Scratch and Large JSON Dump Files
+scratch.dart
+temp_emoji.kt
+test_api.ps1
+parse.ps1
+emoji-kitchen-metadata.json
+emoji-meta.json
+data-by-group.json
+
+# Caches & Logs
+*.log
+.cxx/
+.externalNativeBuild/

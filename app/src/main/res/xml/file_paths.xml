@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="images" path="images/"/>
+    <cache-path name="sticker_cache" path="sticker_cache/"/>
+    <files-path name="stickers" path="stickers/"/>
+</paths>
