@@ -1,5 +1,6 @@
 package com.kiyp.app
 
+import com.google.gson.Gson
 import com.kiyp.app.data.emoji.EmojiItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -43,5 +44,26 @@ class EmojiParserTest {
         assertNotEquals("", parsed)
         assertEquals(String(Character.toChars(0x1F1FA)) + 
                      String(Character.toChars(0x1F1F8)), parsed)
+    }
+
+    @Test
+    fun testDeserializeEmojiArrayWithoutTypeToken() {
+        val sampleJson = """
+            [
+              {
+                "name": "GRINNING FACE",
+                "unified": "1F600",
+                "short_name": "grinning",
+                "short_names": ["grinning"],
+                "category": "Smileys & Emotion",
+                "subcategory": "face-smiling",
+                "sort_order": 1
+              }
+            ]
+        """.trimIndent()
+        val parsed = Gson().fromJson(sampleJson, Array<EmojiItem>::class.java)?.toList() ?: emptyList()
+        assertEquals(1, parsed.size)
+        assertEquals("😀", parsed.first().getEmojiString())
+        assertEquals("Smileys & Emotion", parsed.first().category)
     }
 }

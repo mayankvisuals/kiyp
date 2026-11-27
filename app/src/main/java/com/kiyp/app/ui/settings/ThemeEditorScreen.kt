@@ -61,7 +61,7 @@ fun ThemeEditorScreen(
             SettingsCategory(3, "Keys & Styling", "Key colors, borders, shadows & special keys", Icons.Outlined.Keyboard),
             SettingsCategory(4, "Toolbar", "Toolbar colors, icon colors & actions", Icons.Outlined.Build),
             SettingsCategory(5, "Haptic & Sound", "Vibration duration & typing sound volume", Icons.Outlined.VolumeUp),
-            SettingsCategory(6, "Advanced", "Auto contrast & per-key customizer", Icons.Outlined.Tune),
+            SettingsCategory(6, "Advanced", "Auto-correction, auto contrast & per-key customizer", Icons.Outlined.Tune),
             SettingsCategory(7, "Account & Cloud Sync", "Google sign-in & sticker sync", Icons.Outlined.AccountCircle)
         )
     }
@@ -297,7 +297,9 @@ fun ThemeEditorScreen(
                                     toolbarActiveIconColor = defaultTheme.toolbarActiveIconColor
                                 )
                                 6 -> currentTheme.copy(
-                                    individualKeyStyles = emptyMap()
+                                    individualKeyStyles = emptyMap(),
+                                    autoContrastEnabled = false,
+                                    autoCorrectionEnabled = false
                                 )
                                 else -> currentTheme
                             }
@@ -826,6 +828,14 @@ fun AdvancedTab(theme: KiypTheme, themeManager: ThemeManager) {
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
+            SwitchSettingRow(
+                title = "Auto-Correction",
+                subtitle = "Automatically fix typos when pressing Space",
+                checked = theme.isAutoCorrectionEnabled(),
+                onCheckedChange = { themeManager.updateTheme(theme.copy(autoCorrectionEnabled = it)) }
+            )
+            Divider(modifier = Modifier.padding(vertical = 8.dp))
+
             SwitchSettingRow(
                 title = "Auto Contrast",
                 subtitle = "Automatically adjust text color based on background",

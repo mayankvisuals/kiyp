@@ -153,6 +153,53 @@ object PredictionEngine {
         return wordScoreMap.containsKey(word.lowercase().trim())
     }
 
+    /**
+     * Returns a high-confidence spatial autocorrection for [typedWord] when Space is pressed,
+     * or null if [typedWord] is already known, an uppercase acronym, or ambiguous.
+     */
+    fun findAutoCorrection(
+        typedWord: String,
+        previousWords: List<String> = emptyList(),
+        geometry: KeyboardGeometry = KeyboardGeometry.shared,
+        isHinglishContext: Boolean = false,
+        contextScoreProvider: (String) -> Float = { 0f }
+    ): String? {
+        if (!isLoaded || typedWord.length < 2) return null
+        if (typedWord.all { it.isUpperCase() }) return null
+        for (i in typedWord.indices) {
+            val c = typedWord[i]
+            if (c !in 'a'..'z' && c !in 'A'..'Z') return null
+        }
+
+        val lower = typedWord.lowercase()
+        if (wordScoreMap.containsKey(lower)) return null
+
+        val maxCost = when {
+            lower.length <= 3 -> 0.95f
+            lower.length <= 5 -> 1.25f
+            else -> 1.50f
+        }
+        val matches = findFuzzyCorrections(
+            typed = lower,
+            geometry = geometry,
+            maxEditCost = maxCost,
+            isHinglishContext = isHinglishContext,
+            contextScoreProvider = contextScoreProvider,
+            limit = 2
+        )
+        val best = matches.firstOrNull() ?: return null
+        if (best.word == lower) return null
+
+        val minScore = if (lower.length <= 3) 2.6f else 1.8f
+        if (best.score < minScore) return null
+
+        return if (typedWord[0].isUpperCase()) {
+            best.word.replaceFirstChar { it.uppercase() }
+        } else {
+            best.word
+        }
+    }
+
     fun getSuggestions(prefix: String, limit: Int = 3): List<String> {
         if (!isLoaded || limit <= 0) return emptyList()
         if (prefix.isBlank()) return listOf("I", "The", "We").take(limit)

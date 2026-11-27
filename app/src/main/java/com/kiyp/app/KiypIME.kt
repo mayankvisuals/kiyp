@@ -39,6 +39,9 @@ import kotlinx.coroutines.withContext
 import android.content.ClipboardManager
 import android.content.Context
 import com.kiyp.app.data.clipboard.ClipboardRepository
+import com.kiyp.app.util.FeedbackHelper
+import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicLong
 
 class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
 
@@ -64,12 +67,31 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
     private var lastSwipeAlternatives: List<String> = emptyList()
     @Volatile
     private var lastContextWords: List<String> = emptyList()
+    private val editGeneration = AtomicLong(0L)
+    private val currentTypedWord = StringBuilder(32)
+    private var lastAutoCorrectOriginal: String? = null
+    private var lastAutoCorrectCommitted: String? = null
     private var backspaceSwipeSnapshotText: String? = null
     private var backspaceSwipeAnchorEnd: Int = -1
     private var backspaceSwipeSelectedChars: Int = 0
 
     companion object {
         private val WORD_SPLIT_REGEX = Regex("[^\\p{L}'’]+")
+
+        private fun isTextAutoCorrectEligible(editorInfo: android.view.inputmethod.EditorInfo?): Boolean {
+            if (editorInfo == null) return true
+            val inputType = editorInfo.inputType
+            val typeClass = inputType and android.text.InputType.TYPE_MASK_CLASS
+            if (typeClass != android.text.InputType.TYPE_CLASS_TEXT) return false
+            if ((inputType and android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0) return false
+            val variation = inputType and android.text.InputType.TYPE_MASK_VARIATION
+            return variation != android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD &&
+                variation != android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD &&
+                variation != android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD &&
+                variation != android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS &&
+                variation != android.text.InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS &&
+                variation != android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }
     }
 
     private fun formatWordByShift(word: String, shiftState: ShiftState): String {
@@ -285,6 +307,7 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
         checkPrimaryClip()
         
         serviceScope.launch(Dispatchers.IO) {
+            FeedbackHelper.prewarm(applicationContext)
             checkLatestScreenshot()
             com.kiyp.app.data.emoji.EmojiRepository.loadEmojis(applicationContext)
             com.kiyp.app.data.emoji.EmojiKitchenRepository.loadKitchenMap(applicationContext)
@@ -298,9 +321,13 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
 
     override fun onStartInputView(info: android.view.inputmethod.EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        editGeneration.incrementAndGet()
         swipeDecodeJob?.cancel()
         suggestionJob?.cancel()
         _swipePreviewWord.value = null
+        currentTypedWord.setLength(0)
+        lastAutoCorrectOriginal = null
+        lastAutoCorrectCommitted = null
         backspaceSwipeSnapshotText = null
         backspaceSwipeAnchorEnd = -1
         backspaceSwipeSelectedChars = 0
@@ -309,7 +336,7 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
         lastSwipeAlternatives = emptyList()
         _suggestions.value = emptyList()
         _resetSessionEvent.value = System.currentTimeMillis()
-        updateSuggestions()
+        updateSuggestions(debounceMs = 0L)
         checkPrimaryClip()
         serviceScope.launch(Dispatchers.IO) {
             checkLatestScreenshot()
@@ -318,9 +345,13 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        editGeneration.incrementAndGet()
         swipeDecodeJob?.cancel()
         suggestionJob?.cancel()
         _swipePreviewWord.value = null
+        currentTypedWord.setLength(0)
+        lastAutoCorrectOriginal = null
+        lastAutoCorrectCommitted = null
         backspaceSwipeSnapshotText = null
         backspaceSwipeAnchorEnd = -1
         backspaceSwipeSelectedChars = 0
@@ -349,17 +380,62 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
                 KeyboardView(
                     onTextCommit = { text ->
                         consumeLatestClip()
+                        editGeneration.incrementAndGet()
                         lastSwipedCommittedText = null
                         lastSwipeAlternatives = emptyList()
                         val ic = currentInputConnection ?: return@KeyboardView
-                        val textBefore = if (text == " " || text == "\n" || text == "." || text == ",") {
-                            ic.getTextBeforeCursor(64, 0)?.toString()
-                        } else null
-                        // Commit immediately for zero input lag
+
+                        if (text == " " &&
+                            currentTypedWord.length >= 2 &&
+                            themeManager.currentTheme.value.isAutoCorrectionEnabled() &&
+                            isTextAutoCorrectEligible(currentInputEditorInfo)
+                        ) {
+                            val typed = currentTypedWord.toString()
+                            currentTypedWord.setLength(0)
+                            val prevWords = lastContextWords
+                            val isHinglishCtx = AdaptiveNlpEngine.detectHinglishContext(prevWords) >= 0.45f
+                            val corrected = PredictionEngine.findAutoCorrection(
+                                typedWord = typed,
+                                previousWords = prevWords,
+                                geometry = keyboardGeometry,
+                                isHinglishContext = isHinglishCtx,
+                                contextScoreProvider = { w -> AdaptiveNlpEngine.scoreCandidate(prevWords, w) }
+                            )
+                            if (corrected != null) {
+                                val committed = "$corrected "
+                                ic.beginBatchEdit()
+                                ic.deleteSurroundingText(typed.length, 0)
+                                ic.commitText(committed, 1)
+                                ic.endBatchEdit()
+                                lastAutoCorrectOriginal = typed
+                                lastAutoCorrectCommitted = committed
+                                serviceScope.launch(Dispatchers.Default) {
+                                    val beforeNow = ic.getTextBeforeCursor(64, 0)?.toString() ?: ""
+                                    val words = extractWords(beforeNow.trim())
+                                    if (words.size >= 2) {
+                                        AdaptiveNlpEngine.learnSequence(words)
+                                    }
+                                }
+                                return@KeyboardView
+                            }
+                        }
+
+                        lastAutoCorrectOriginal = null
+                        lastAutoCorrectCommitted = null
+                        if (text.length == 1 && text[0].isLetter()) {
+                            currentTypedWord.append(text)
+                            if (!_hasText.value) _hasText.value = true
+                        } else {
+                            currentTypedWord.setLength(0)
+                        }
+
+                        // Commit immediately with zero synchronous Binder IPC before commitText
                         ic.commitText(text, 1)
-                        if (textBefore != null) {
+
+                        if (text == " " || text == "\n" || text == "." || text == ",") {
                             serviceScope.launch(Dispatchers.Default) {
-                                val words = extractWords(textBefore.trim())
+                                val beforeNow = ic.getTextBeforeCursor(64, 0)?.toString() ?: return@launch
+                                val words = extractWords(beforeNow.trim())
                                 if (words.size >= 2) {
                                     AdaptiveNlpEngine.learnSequence(words)
                                 }
@@ -368,7 +444,29 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
                     },
                     onBackspace = {
                         consumeLatestClip()
+                        editGeneration.incrementAndGet()
                         val ic = currentInputConnection ?: return@KeyboardView
+
+                        val autoOrig = lastAutoCorrectOriginal
+                        val autoComm = lastAutoCorrectCommitted
+                        if (autoOrig != null && autoComm != null) {
+                            val textBefore = ic.getTextBeforeCursor(48, 0)?.toString() ?: ""
+                            if (textBefore.endsWith(autoComm)) {
+                                ic.beginBatchEdit()
+                                ic.deleteSurroundingText(autoComm.length, 0)
+                                ic.commitText(autoOrig, 1)
+                                ic.endBatchEdit()
+                                lastAutoCorrectOriginal = null
+                                lastAutoCorrectCommitted = null
+                                currentTypedWord.setLength(0)
+                                currentTypedWord.append(autoOrig)
+                                updateSuggestions(debounceMs = 0L)
+                                return@KeyboardView
+                            }
+                        }
+                        lastAutoCorrectOriginal = null
+                        lastAutoCorrectCommitted = null
+
                         val swiped = lastSwipedCommittedText
                         if (swiped != null) {
                             val textBefore = ic.getTextBeforeCursor(64, 0)?.toString() ?: ""
@@ -376,17 +474,25 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
                                 ic.deleteSurroundingText(swiped.length, 0)
                                 lastSwipedCommittedText = null
                                 lastSwipeAlternatives = emptyList()
-                                updateSuggestions()
+                                currentTypedWord.setLength(0)
+                                updateSuggestions(debounceMs = 0L)
                                 return@KeyboardView
                             }
                         }
                         lastSwipedCommittedText = null
                         lastSwipeAlternatives = emptyList()
+                        if (currentTypedWord.isNotEmpty()) {
+                            currentTypedWord.deleteCharAt(currentTypedWord.length - 1)
+                        }
                         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
                         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
                     },
                     onEnter = {
                         consumeLatestClip()
+                        editGeneration.incrementAndGet()
+                        currentTypedWord.setLength(0)
+                        lastAutoCorrectOriginal = null
+                        lastAutoCorrectCommitted = null
                         lastSwipedCommittedText = null
                         lastSwipeAlternatives = emptyList()
                         currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
@@ -406,6 +512,10 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
                         }
                     },
                     onSuggestionCommit = { word ->
+                        editGeneration.incrementAndGet()
+                        currentTypedWord.setLength(0)
+                        lastAutoCorrectOriginal = null
+                        lastAutoCorrectCommitted = null
                         if (word.startsWith("image://")) {
                             lastSwipedCommittedText = null
                             lastSwipeAlternatives = emptyList()
@@ -507,6 +617,10 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
                     onSwipeCommit = { points, shiftState ->
                         swipeDecodeJob?.cancel()
                         _swipePreviewWord.value = null
+                        editGeneration.incrementAndGet()
+                        currentTypedWord.setLength(0)
+                        lastAutoCorrectOriginal = null
+                        lastAutoCorrectCommitted = null
                         consumeLatestClip()
                         val ic = currentInputConnection ?: return@KeyboardView
                         val textBefore = ic.getTextBeforeCursor(64, 0)?.toString() ?: ""
@@ -654,30 +768,41 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (backspaceSwipeSnapshotText == null) {
-            updateSuggestions()
+            val delta = newSelEnd - oldSelEnd
+            if (oldSelEnd >= 0 && newSelEnd >= 0 && (delta < -1 || delta > 1)) {
+                currentTypedWord.setLength(0)
+                lastAutoCorrectOriginal = null
+                lastAutoCorrectCommitted = null
+            }
+            updateSuggestions(debounceMs = 16L)
         }
     }
 
-    private fun updateSuggestions() {
+    private fun updateSuggestions(debounceMs: Long = 16L) {
         val ic = currentInputConnection ?: return
-        val textBefore = ic.getTextBeforeCursor(64, 0)?.toString() ?: ""
-        val hasAnyText = textBefore.isNotEmpty() || !ic.getTextAfterCursor(1, 0).isNullOrEmpty()
-        
-        if (_hasText.value != hasAnyText) {
-            _hasText.value = hasAnyText
-        }
-
-        // Preserve swipe alternatives while user hasn't moved away from the just-swiped word
-        val swiped = lastSwipedCommittedText
-        val alternativesSnapshot = lastSwipeAlternatives
-        if (swiped != null && !textBefore.endsWith(swiped)) {
-            lastSwipedCommittedText = null
-            lastSwipeAlternatives = emptyList()
-        }
+        val gen = editGeneration.get()
 
         suggestionJob?.cancel()
         suggestionJob = serviceScope.launch(Dispatchers.Default) {
-            if (swiped != null && textBefore.endsWith(swiped) && alternativesSnapshot.isNotEmpty()) {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            if (gen != editGeneration.get()) return@launch
+
+            val textBefore = ic.getTextBeforeCursor(64, 0)?.toString() ?: ""
+            val hasAnyText = textBefore.isNotEmpty() || !ic.getTextAfterCursor(1, 0).isNullOrEmpty()
+
+            if (_hasText.value != hasAnyText) {
+                _hasText.value = hasAnyText
+            }
+
+            // Preserve swipe alternatives while user hasn't moved away from the just-swiped word
+            val swiped = lastSwipedCommittedText
+            val alternativesSnapshot = lastSwipeAlternatives
+            if (swiped != null && !textBefore.endsWith(swiped)) {
+                lastSwipedCommittedText = null
+                lastSwipeAlternatives = emptyList()
+            } else if (swiped != null && textBefore.endsWith(swiped) && alternativesSnapshot.isNotEmpty()) {
                 val swipedWord = swiped.trim()
                 val emojis = EmojiPredictor.predictEmoji(swipedWord)
                 _suggestions.value = (emojis + alternativesSnapshot).distinct()
@@ -727,7 +852,9 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
                 }
             }
 
-            _suggestions.value = preds.distinct()
+            if (gen == editGeneration.get()) {
+                _suggestions.value = preds.distinct()
+            }
         }
     }
 
@@ -787,16 +914,23 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
                     }
                     conn.endBatchEdit()
                 }
+                currentTypedWord.setLength(0)
+                lastAutoCorrectOriginal = null
+                lastAutoCorrectCommitted = null
                 lastSwipedCommittedText = null
                 lastSwipeAlternatives = emptyList()
                 consumeLatestClip()
-                updateSuggestions()
+                updateSuggestions(debounceMs = 0L)
             }
         }
     }
 
     private fun moveCursorBy(delta: Int) {
         if (delta == 0) return
+        editGeneration.incrementAndGet()
+        currentTypedWord.setLength(0)
+        lastAutoCorrectOriginal = null
+        lastAutoCorrectCommitted = null
         val ic = currentInputConnection ?: return
         ic.finishComposingText()
         val extracted = try {
@@ -866,6 +1000,10 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
 
         if (ic == null) return
         if (confirm && selectedChars > 0) {
+            editGeneration.incrementAndGet()
+            currentTypedWord.setLength(0)
+            lastAutoCorrectOriginal = null
+            lastAutoCorrectCommitted = null
             lastSwipedCommittedText = null
             lastSwipeAlternatives = emptyList()
             consumeLatestClip()
@@ -874,7 +1012,7 @@ class KiypIME : InputMethodService(), LifecycleOwner, ViewModelStoreOwner, Saved
             } else {
                 ic.deleteSurroundingText(selectedChars, 0)
             }
-            updateSuggestions()
+            updateSuggestions(debounceMs = 0L)
         } else if (anchorEnd >= 0) {
             ic.setSelection(anchorEnd, anchorEnd)
         }

@@ -5,10 +5,13 @@ import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.InputStreamReader
 
 object EmojiKitchenRepository {
+    private val loadMutex = Mutex()
     var combinations: Map<String, Map<String, String>> = emptyMap()
         private set
 
@@ -21,7 +24,9 @@ object EmojiKitchenRepository {
 
     suspend fun loadKitchenMap(context: Context) = withContext(Dispatchers.IO) {
         if (isLoaded) return@withContext
-        try {
+        loadMutex.withLock {
+            if (isLoaded) return@withContext
+            try {
             val inputStream = context.assets.open("emoji_kitchen_map.json")
             val reader = InputStreamReader(inputStream)
             val type = object : TypeToken<Map<String, Map<String, String>>>() {}.type
@@ -42,10 +47,11 @@ object EmojiKitchenRepository {
 
             combinations = loaded
             indexedCombinations = index.mapValues { it.value.toList() }
-            isLoaded = true
-            Log.d("EmojiKitchenRepository", "Loaded ${combinations.size} emojis with combinations.")
-        } catch (e: Exception) {
-            Log.e("EmojiKitchenRepository", "Error loading emoji kitchen map", e)
+                isLoaded = true
+                Log.d("EmojiKitchenRepository", "Loaded ${combinations.size} emojis with combinations.")
+            } catch (e: Exception) {
+                Log.e("EmojiKitchenRepository", "Error loading emoji kitchen map", e)
+            }
         }
     }
 

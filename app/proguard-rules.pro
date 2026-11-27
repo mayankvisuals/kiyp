@@ -1,10 +1,13 @@
-# Preserve generic type signatures and annotations for Gson TypeToken & @SerializedName
+# Preserve generic type signatures, enclosing methods, and annotations for Gson TypeToken & @SerializedName in R8 Full Mode
 -keepattributes Signature
+-keepattributes EnclosingMethod
 -keepattributes *Annotation*
 -keepattributes InnerClasses
 
-# Gson classes & TypeAdapters
+# Gson classes, TypeAdapters, and TypeToken subclasses
 -keep class com.google.gson.** { *; }
+-keep class com.google.gson.reflect.TypeToken { *; }
+-keep class * extends com.google.gson.reflect.TypeToken { *; }
 -dontwarn com.google.gson.**
 -dontwarn sun.misc.**
 

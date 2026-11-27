@@ -5,6 +5,9 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.SoundPool
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -31,6 +34,25 @@ object FeedbackHelper {
     private var lastVibrationEffect: VibrationEffect? = null
     @Volatile
     private var cachedAudioManager: AudioManager? = null
+
+    private val feedbackHandler: Handler by lazy {
+        val thread = HandlerThread("KiypFeedbackThread", Process.THREAD_PRIORITY_URGENT_AUDIO).apply {
+            start()
+        }
+        Handler(thread.looper)
+    }
+
+    /**
+     * Pre-initializes Vibrator and SoundPool off the touch thread during IME startup
+     * so the very first key press experiences zero cold initialization lag.
+     */
+    fun prewarm(context: Context) {
+        val appCtx = context.applicationContext
+        getVibrator(appCtx)
+        initSoundPool(appCtx)
+        // Ensure HandlerThread is spun up ahead of first tap
+        feedbackHandler
+    }
 
     private fun initSoundPool(context: Context) {
         if (isSoundPoolInitialized) return
@@ -94,46 +116,56 @@ object FeedbackHelper {
         isSoundEnabled: Boolean,
         soundVolume: Float = 0.5f
     ) {
-        if (isHapticEnabled) {
-            try {
-                val vibrator = getVibrator(view.context)
-                if (vibrator != null) {
-                    val duration = hapticDurationMs.coerceIn(5, 150).toLong()
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        var effect = lastVibrationEffect
-                        if (effect == null || lastVibrationDurationMs != duration) {
-                            effect = VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE)
-                            lastVibrationEffect = effect
-                            lastVibrationDurationMs = duration
-                        }
-                        vibrator.vibrate(effect)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        vibrator.vibrate(duration)
-                    }
-                } else {
-                    view.performHapticFeedback(
-                        HapticFeedbackConstants.KEYBOARD_TAP,
-                        HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-                    )
-                }
-            } catch (_: Exception) {}
+        if (!isHapticEnabled && !isSoundEnabled) return
+        val appCtx = view.context.applicationContext
+
+        if (isHapticEnabled && vibratorChecked && !cachedHasVibrator) {
+            // Fallback path for hardware without Vibrator service must run on View's UI thread
+            view.performHapticFeedback(
+                HapticFeedbackConstants.KEYBOARD_TAP,
+                HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+            )
+            if (!isSoundEnabled) return
         }
 
-        if (isSoundEnabled) {
-            try {
-                val vol = soundVolume.coerceIn(0.05f, 1.0f)
-                initSoundPool(view.context.applicationContext)
-
-                if (keypressSoundId != 0) {
-                    soundPool?.play(keypressSoundId, vol, vol, 1, 0, 1.0f)
-                } else {
-                    val audioManager = cachedAudioManager ?: (view.context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
-                        cachedAudioManager = it
+        // Dispatch Binder IPC (VibratorManagerService / SoundPool) onto dedicated high-priority thread
+        feedbackHandler.post {
+            if (isHapticEnabled) {
+                try {
+                    val vibrator = getVibrator(appCtx)
+                    if (vibrator != null) {
+                        val duration = hapticDurationMs.coerceIn(5, 150).toLong()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            var effect = lastVibrationEffect
+                            if (effect == null || lastVibrationDurationMs != duration) {
+                                effect = VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE)
+                                lastVibrationEffect = effect
+                                lastVibrationDurationMs = duration
+                            }
+                            vibrator.vibrate(effect)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            vibrator.vibrate(duration)
+                        }
                     }
-                    audioManager?.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, vol)
-                }
-            } catch (_: Exception) {}
+                } catch (_: Exception) {}
+            }
+
+            if (isSoundEnabled) {
+                try {
+                    val vol = soundVolume.coerceIn(0.05f, 1.0f)
+                    initSoundPool(appCtx)
+
+                    if (keypressSoundId != 0) {
+                        soundPool?.play(keypressSoundId, vol, vol, 1, 0, 1.0f)
+                    } else {
+                        val audioManager = cachedAudioManager ?: (appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
+                            cachedAudioManager = it
+                        }
+                        audioManager?.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, vol)
+                    }
+                } catch (_: Exception) {}
+            }
         }
     }
 }

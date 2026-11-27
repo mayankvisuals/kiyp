@@ -5,6 +5,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
@@ -33,6 +34,7 @@ val GoogleSansText = FontFamily.Default
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "kiyp_settings")
 
+@Immutable
 data class IndividualKeyStyle(
     val backgroundColor: Color? = null,
     val textColor: Color? = null,
@@ -46,6 +48,7 @@ data class IndividualKeyStyle(
     fun effectiveWidthMultiplier(): Float = (widthMultiplier ?: 1.0f).coerceIn(0.55f, 1.85f)
 }
 
+@Immutable
 data class KiypTheme(
     val themeId: String = "light",
     val themeName: String = "Kiyp Light",
@@ -150,6 +153,7 @@ data class KiypTheme(
     // Advanced
     val individualKeyStyles: Map<String, IndividualKeyStyle> = emptyMap(),
     val autoContrastEnabled: Boolean = false,
+    val autoCorrectionEnabled: Boolean? = null,
     
     // Dynamic Mode
     val isDynamicColorDriven: Boolean = false
@@ -160,6 +164,7 @@ data class KiypTheme(
     fun effectiveZxcvKeyWidthScale(): Float = (zxcvKeyWidthScale ?: 1.0f).coerceIn(0.70f, 1.20f)
     fun effectiveZxcvRowWidth(): Float = (zxcvRowWidthFraction ?: 1.0f).coerceIn(0.75f, 1.0f)
     fun effectiveBottomRowWidth(): Float = (bottomRowWidthFraction ?: 1.0f).coerceIn(0.75f, 1.0f)
+    fun isAutoCorrectionEnabled(): Boolean = autoCorrectionEnabled == true
 
     fun styleFor(keyData: com.kiyp.app.ui.KeyData): IndividualKeyStyle? {
         val canonical = keyData.styleKey()

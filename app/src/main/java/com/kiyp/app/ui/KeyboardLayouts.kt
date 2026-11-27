@@ -1,5 +1,7 @@
 package com.kiyp.app.ui
 
+import androidx.compose.runtime.Immutable
+
 enum class KeyAction {
     INPUT_TEXT,
     BACKSPACE,
@@ -14,6 +16,7 @@ enum class KeyAction {
     PERIOD
 }
 
+@Immutable
 data class KeyData(
     val text: String = "",
     val hint: String? = null,

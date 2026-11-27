@@ -1,6 +1,8 @@
 package com.kiyp.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,9 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -27,9 +26,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -47,13 +49,16 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,6 +68,11 @@ import com.kiyp.app.data.sticker.TextStickerRenderer
 import com.kiyp.app.data.translate.TranslationEngine
 import com.kiyp.app.theme.GoogleSansText
 import com.kiyp.app.theme.KiypTheme
+import com.kiyp.app.util.FeedbackHelper
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private data class KeyPreviewState(
@@ -151,6 +161,9 @@ fun KeyboardView(
     val latestOnBackspaceSwipeSelect by rememberUpdatedState(onBackspaceSwipeSelect)
     val latestOnBackspaceSwipeCommit by rememberUpdatedState(onBackspaceSwipeCommit)
     val latestOnAnyKeyTapOverride by rememberUpdatedState(onAnyKeyTapOverride)
+    val latestOnSwipeCommit by rememberUpdatedState(onSwipeCommit)
+    val latestOnSwipeLivePreview by rememberUpdatedState(onSwipeLivePreview)
+    val latestOnEnterSwipeUpSticker by rememberUpdatedState(onEnterSwipeUpSticker)
 
     val handleKeyPress: (KeyData) -> Unit = remember {
         { key ->
@@ -269,7 +282,7 @@ fun KeyboardView(
                     KeyAction.SWITCH_TO_EMOJI -> {
                         keyboardState = state.copy(inputMode = InputMode.EMOJI)
                     }
-                    else -> {}
+                    else -> keyboardState = state
                 }
             }
         }
@@ -277,24 +290,36 @@ fun KeyboardView(
 
     var rootOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
     var rootWidthPx by remember { mutableStateOf(0) }
-    var activeKeyPreview by remember { mutableStateOf<KeyPreviewState?>(null) }
-    var enterOverlayState by remember { mutableStateOf<EnterActionOverlayState?>(null) }
-    val latestOnEnterSwipeUpSticker by rememberUpdatedState(onEnterSwipeUpSticker)
+    // Isolated overlay state holders prevent recomposing the 35-key grid on key tap
+    val previewStateHolder = remember { mutableStateOf<KeyPreviewState?>(null) }
+    val enterOverlayHolder = remember { mutableStateOf<EnterActionOverlayState?>(null) }
 
     LaunchedEffect(resetSessionEvent) {
         if (resetSessionEvent > 0L) {
-            activeKeyPreview = null
-            enterOverlayState = null
+            previewStateHolder.value = null
+            enterOverlayHolder.value = null
         }
     }
 
     val stableCursorMove: (Int) -> Unit = remember { { steps -> latestOnCursorMove(steps) } }
     val stableBackspaceSwipeSelect: (Int) -> Unit = remember { { count -> latestOnBackspaceSwipeSelect(count) } }
     val stableBackspaceSwipeCommit: (Boolean) -> Unit = remember { { confirm -> latestOnBackspaceSwipeCommit(confirm) } }
+    val stableEnterSwipeUpAction: () -> Unit = remember { { latestOnEnterSwipeUpSticker() } }
+    val stableSwipeCommit: (List<Point2D>, ShiftState) -> Unit = remember {
+        { points, shift ->
+            latestOnSwipeCommit(points, shift)
+            if (latestKeyboardState.shiftState == ShiftState.UPPER) {
+                keyboardState = latestKeyboardState.copy(shiftState = ShiftState.LOWER)
+            }
+        }
+    }
+    val stableSwipeLivePreview: (List<Point2D>, ShiftState) -> Unit = remember {
+        { points, shift -> latestOnSwipeLivePreview(points, shift) }
+    }
 
     val handleKeyPreviewChanged: (Boolean, String, Rect?) -> Unit = remember {
         { visible, label, rect ->
-            activeKeyPreview = if (visible && rect != null) {
+            previewStateHolder.value = if (visible && rect != null) {
                 KeyPreviewState(label, rect)
             } else {
                 null
@@ -304,7 +329,7 @@ fun KeyboardView(
 
     val handleEnterOverlayChanged: (Boolean, Boolean, Rect?) -> Unit = remember {
         { visible, hovered, rect ->
-            enterOverlayState = if (visible && rect != null) {
+            enterOverlayHolder.value = if (visible && rect != null) {
                 EnterActionOverlayState(hovered, rect)
             } else {
                 null
@@ -312,18 +337,16 @@ fun KeyboardView(
         }
     }
 
-    val stableEnterSwipeUpAction: () -> Unit = remember {
-        { latestOnEnterSwipeUpSticker() }
+    val handleEmojiTap: (String) -> Unit = remember {
+        { emoji ->
+            val state = latestKeyboardState
+            val newList = (state.selectedFusionEmojis + emoji).takeLast(2)
+            keyboardState = state.copy(selectedFusionEmojis = newList)
+            latestOnTextCommit(emoji)
+        }
     }
-    val noopEnterOverlay: (Boolean, Boolean, Rect?) -> Unit = remember { { _, _, _ -> } }
 
-    val handleEmojiTap: (String) -> Unit = { emoji ->
-        val newList = (keyboardState.selectedFusionEmojis + emoji).takeLast(2)
-        keyboardState = keyboardState.copy(
-            selectedFusionEmojis = newList
-        )
-        onTextCommit(emoji)
-    }
+    val suggestionsData = remember(suggestions) { SuggestionStripData(suggestions) }
 
     val sideMargin = theme.keyboardMarginHorizontalDp.dp
     val paddingMod = if (theme.isFloating) {
@@ -333,8 +356,8 @@ fun KeyboardView(
     } else {
         Modifier
     }
-    
-    androidx.compose.foundation.layout.Box(
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .onGloballyPositioned { coords ->
@@ -371,490 +394,135 @@ fun KeyboardView(
                     alpha = theme.keyboardOpacity
                 )
             }
-            
+
             Column(
                 modifier = Modifier.fillMaxWidth()
             ) {
-        
-        // Translator text preview strip (moved ABOVE toolbar)
-        if (keyboardState.inputMode == InputMode.TRANSLATE) {
-            val cursorVisible by androidx.compose.runtime.produceState(initialValue = true) {
-                while (true) {
-                    kotlinx.coroutines.delay(500)
-                    value = !value
-                }
-            }
-            val isDownloading by TranslationEngine.isDownloadingModel.collectAsState()
-            
-            androidx.compose.material3.Surface(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-                color = theme.specialKeyColor.copy(alpha = 0.5f),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
-                    // Top Row: Lang1 <-> Lang2 | Close
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        var sourceExpanded by remember { mutableStateOf(false) }
-                        var targetExpanded by remember { mutableStateOf(false) }
-                        
-                        Box {
-                            androidx.compose.material3.TextButton(onClick = { sourceExpanded = true }) {
-                                androidx.compose.material3.Text(keyboardState.sourceLanguage, color = theme.keyTextColor)
-                            }
-                            androidx.compose.material3.DropdownMenu(expanded = sourceExpanded, onDismissRequest = { sourceExpanded = false }) {
-                                TranslationEngine.availableLanguages.keys.forEach { lang ->
-                                    androidx.compose.material3.DropdownMenuItem(
-                                        text = { androidx.compose.material3.Text(lang) },
-                                        onClick = { 
-                                            keyboardState = keyboardState.copy(sourceLanguage = lang)
-                                            sourceExpanded = false
-                                            TranslationEngine.prepareTranslator(lang, keyboardState.targetLanguage)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                        
-                        androidx.compose.material3.IconButton(onClick = { 
-                            val newSource = keyboardState.targetLanguage
-                            val newTarget = keyboardState.sourceLanguage
-                            keyboardState = keyboardState.copy(
-                                sourceLanguage = newSource, 
-                                targetLanguage = newTarget
-                            )
-                            TranslationEngine.prepareTranslator(newSource, newTarget)
-                        }) {
-                            androidx.compose.material3.Icon(Icons.Outlined.SwapHoriz, contentDescription = "Swap", tint = theme.keyTextColor)
-                        }
-                        
-                        Box {
-                            androidx.compose.material3.TextButton(onClick = { targetExpanded = true }) {
-                                androidx.compose.material3.Text(keyboardState.targetLanguage, color = theme.keyTextColor)
-                            }
-                            androidx.compose.material3.DropdownMenu(expanded = targetExpanded, onDismissRequest = { targetExpanded = false }) {
-                                TranslationEngine.availableLanguages.keys.forEach { lang ->
-                                    androidx.compose.material3.DropdownMenuItem(
-                                        text = { androidx.compose.material3.Text(lang) },
-                                        onClick = { 
-                                            keyboardState = keyboardState.copy(targetLanguage = lang)
-                                            targetExpanded = false
-                                            TranslationEngine.prepareTranslator(keyboardState.sourceLanguage, lang)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                        
-                        if (isDownloading) {
-                            androidx.compose.material3.CircularProgressIndicator(modifier = Modifier.size(24.dp).padding(4.dp), color = theme.accentColor, strokeWidth = 2.dp)
-                        }
-                        
-                        Spacer(modifier = Modifier.weight(1f))
-                        
-                        androidx.compose.material3.IconButton(onClick = { 
-                            TranslationEngine.cancelPending()
-                            onFinishComposing()
-                            keyboardState = keyboardState.copy(inputMode = InputMode.TEXT, translatorText = "") 
-                        }) {
-                            androidx.compose.material3.Icon(Icons.Outlined.Close, contentDescription = "Close", tint = theme.keyTextColor)
-                        }
-                    }
-                    
-                    // Bottom Row: Text input display with cursor
-                    val displayText = if (keyboardState.translatorText.isEmpty()) "Translate..." else keyboardState.translatorText
-                    val cursorStr = if (cursorVisible) "|" else " "
-                    
-                    androidx.compose.material3.Text(
-                        text = displayText + cursorStr,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        color = if (keyboardState.translatorText.isEmpty()) theme.hintColor else theme.keyTextColor,
-                        fontSize = androidx.compose.ui.unit.TextUnit(16f, androidx.compose.ui.unit.TextUnitType.Sp),
-                        maxLines = 2
+                if (keyboardState.inputMode == InputMode.TRANSLATE) {
+                    TranslatorHeaderStrip(
+                        keyboardState = keyboardState,
+                        theme = theme,
+                        onStateChanged = { keyboardState = it },
+                        onFinishComposing = onFinishComposing
                     )
                 }
-            }
-        }
 
-        if (theme.toolbarEnabled) {
-            // Toolbar
-            KeyboardToolbar(
-                keyboardState = keyboardState.copy(suggestions = suggestions),
-                theme = theme,
-                latestClip = latestClip,
-                hasText = hasText,
-                onStateChanged = { newState ->
-                    keyboardState = newState
-                },
-                onSuggestionCommit = { word ->
-                    onSuggestionCommit(word)
-                    onClearLatestClip()
-                }
-            )
-        }
-
-        when (keyboardState.inputMode) {
-            InputMode.TEXT, InputMode.RESIZE -> {
-                val rows = when (keyboardState.layoutType) {
-                    LayoutType.ALPHABET -> if (theme.showNumberRow) {
-                        listOf(KeyboardLayouts.numberHeaderRow) + KeyboardLayouts.qwertyRows
-                    } else {
-                        KeyboardLayouts.qwertyRows
-                    }
-                    LayoutType.NUMBERS -> KeyboardLayouts.numberRows
-                    LayoutType.SYMBOLS -> KeyboardLayouts.symbolRows
-                }
-
-                val keyRowHeight = (theme.keyHeightDp + theme.keySpacingDp).dp
-
-                var gridOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
-                val keyWindowRects = remember { HashMap<Char, Rect>(32) }
-                // Plain list + draw-only tick keeps Canvas at 60/120fps with ZERO recompositions
-                val activeSwipePoints = remember { ArrayList<Offset>(64) }
-                var trailTick by remember { mutableStateOf(0) }
-                var isSwiping by remember { mutableStateOf(false) }
-
-                val currentShiftState by rememberUpdatedState(keyboardState.shiftState)
-                val currentInputMode by rememberUpdatedState(keyboardState.inputMode)
-                val currentLayoutType by rememberUpdatedState(keyboardState.layoutType)
-                val latestOnSwipeCommit by rememberUpdatedState(onSwipeCommit)
-                val latestOnSwipeLivePreview by rememberUpdatedState(onSwipeLivePreview)
-                val noopKeyPress: (KeyData) -> Unit = remember { {} }
-                val effectiveKeyPress = if (keyboardState.inputMode == InputMode.RESIZE) noopKeyPress else handleKeyPress
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onGloballyPositioned { coords ->
-                            val newOffset = coords.positionInWindow()
-                            if (newOffset != gridOffsetInWindow) {
-                                gridOffsetInWindow = newOffset
-                                for ((ch, rect) in keyWindowRects) {
-                                    keyboardGeometry.updateKey(
-                                        char = ch,
-                                        left = rect.left - newOffset.x,
-                                        top = rect.top - newOffset.y,
-                                        right = rect.right - newOffset.x,
-                                        bottom = rect.bottom - newOffset.y
-                                    )
-                                }
-                            }
+                if (theme.toolbarEnabled) {
+                    KeyboardToolbar(
+                        keyboardState = keyboardState,
+                        suggestionsData = suggestionsData,
+                        theme = theme,
+                        latestClip = latestClip,
+                        hasText = hasText,
+                        onStateChanged = { newState -> keyboardState = newState },
+                        onSuggestionCommit = { word ->
+                            onSuggestionCommit(word)
+                            onClearLatestClip()
                         }
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(
-                                    requireUnconsumed = false,
-                                    pass = PointerEventPass.Initial
-                                )
-                                if (currentInputMode != InputMode.TEXT || currentLayoutType != LayoutType.ALPHABET) {
-                                    return@awaitEachGesture
-                                }
-                                if (currentEvent.changes.count { it.pressed } > 1) {
-                                    return@awaitEachGesture
-                                }
-                                val startPos = down.position
-                                if (!keyboardGeometry.isPointOnAlphabetKey(startPos.x, startPos.y)) {
-                                    return@awaitEachGesture
-                                }
-
-                                val swipeThreshold = viewConfiguration.touchSlop * 1.6f
-                                var swipingActive = false
-                                var lastPreviewTime = 0L
-                                activeSwipePoints.clear()
-                                activeSwipePoints.add(startPos)
-
-                                while (true) {
-                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                                    // Multi-touch fast typing: if a second thumb touches down before swipe starts, abort swipe immediately
-                                    if (!swipingActive && event.changes.count { it.pressed } > 1) {
-                                        activeSwipePoints.clear()
-                                        trailTick = 0
-                                        isSwiping = false
-                                        return@awaitEachGesture
-                                    }
-
-                                    val change = event.changes.firstOrNull { it.id == down.id }
-                                        ?: event.changes.firstOrNull()
-                                        ?: break
-
-                                    if (change.changedToUpIgnoreConsumed() || !change.pressed) {
-                                        if (swipingActive) {
-                                            change.consume()
-                                            val path2D = activeSwipePoints.map { Point2D(it.x, it.y) }
-                                            latestOnSwipeCommit(path2D, currentShiftState)
-                                            if (currentShiftState == ShiftState.UPPER) {
-                                                keyboardState = keyboardState.copy(shiftState = ShiftState.LOWER)
-                                            }
-                                        }
-                                        activeSwipePoints.clear()
-                                        trailTick = 0
-                                        isSwiping = false
-                                        break
-                                    }
-
-                                    val pos = change.position
-                                    if (!swipingActive && (pos - startPos).getDistance() >= swipeThreshold) {
-                                        swipingActive = true
-                                        isSwiping = true
-                                        activeKeyPreview = null
-                                    }
-
-                                    if (swipingActive) {
-                                        change.consume()
-                                        val lastPt = activeSwipePoints.last()
-                                        if ((pos - lastPt).getDistance() >= 4f) {
-                                            activeSwipePoints.add(pos)
-                                            trailTick++
-
-                                            val now = System.currentTimeMillis()
-                                            if (now - lastPreviewTime >= 75L && activeSwipePoints.size >= 4) {
-                                                lastPreviewTime = now
-                                                val path2D = activeSwipePoints.map { Point2D(it.x, it.y) }
-                                                latestOnSwipeLivePreview(path2D, currentShiftState)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = theme.keyboardMarginHorizontalDp.dp, vertical = 4.dp)
-                    ) {
-                        rows.forEach { rowKeys ->
-                            val firstKey = rowKeys.firstOrNull()
-                            val isAlphabet = keyboardState.layoutType == LayoutType.ALPHABET
-                            val isNumberRow = isAlphabet && firstKey?.text == "1"
-                            val isQwertyRow = isAlphabet && firstKey?.text == "q"
-                            val isAsdfRow = isAlphabet && firstKey?.text == "a"
-                            val isZxcvRow = isAlphabet && firstKey?.action == KeyAction.SHIFT
-                            val isBottomRow = firstKey?.action == KeyAction.SWITCH_TO_NUMBERS ||
-                                firstKey?.action == KeyAction.SWITCH_TO_ALPHABET
-
-                            val rowWidthFraction = when {
-                                isNumberRow -> theme.effectiveNumberRowWidth()
-                                isQwertyRow -> theme.effectiveQwertyRowWidth()
-                                isAsdfRow -> theme.effectiveAsdfRowWidth()
-                                isZxcvRow -> theme.effectiveZxcvRowWidth()
-                                isBottomRow -> theme.effectiveBottomRowWidth()
-                                else -> 1.0f
-                            }
-                            val adaptiveWeights = remember(rowKeys, theme, isZxcvRow) {
-                                KeyboardLayouts.computeAdaptiveRowWeights(
-                                    rowKeys = rowKeys,
-                                    theme = theme,
-                                    isAlphabetZxcvRow = isZxcvRow
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(keyRowHeight),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth(rowWidthFraction)
-                                        .fillMaxHeight()
-                                ) {
-                                    rowKeys.forEachIndexed { keyIdx, key ->
-                                        val onPosCallback: (Rect) -> Unit = remember(key.text, key.action, keyboardState.layoutType) {
-                                            { windowRect ->
-                                                if (currentLayoutType == LayoutType.ALPHABET &&
-                                                    key.action == KeyAction.INPUT_TEXT &&
-                                                    key.text.length == 1
-                                                ) {
-                                                    val ch = key.text[0].lowercaseChar()
-                                                    if (ch in 'a'..'z') {
-                                                        keyWindowRects[ch] = windowRect
-                                                        keyboardGeometry.updateKey(
-                                                            char = ch,
-                                                            left = windowRect.left - gridOffsetInWindow.x,
-                                                            top = windowRect.top - gridOffsetInWindow.y,
-                                                            right = windowRect.right - gridOffsetInWindow.x,
-                                                            bottom = windowRect.bottom - gridOffsetInWindow.y
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        val isCustomizingKeys = onAnyKeyTapOverride != null
-                                        KeyComposable(
-                                            keyData = key,
-                                            shiftState = keyboardState.shiftState,
-                                            theme = theme,
-                                            modifier = Modifier.weight(adaptiveWeights[keyIdx]),
-                                            onKeyPress = effectiveKeyPress,
-                                            onKeyPositioned = onPosCallback,
-                                            onKeyPreviewChanged = handleKeyPreviewChanged,
-                                            onEnterOverlayChanged = if (!isCustomizingKeys && key.action == KeyAction.ENTER && keyboardState.inputMode == InputMode.TEXT) {
-                                                handleEnterOverlayChanged
-                                            } else {
-                                                noopEnterOverlay
-                                            },
-                                            onEnterSwipeUpAction = stableEnterSwipeUpAction,
-                                            onCursorMove = if (!isCustomizingKeys && key.action == KeyAction.SPACE) stableCursorMove else { _ -> },
-                                            onBackspaceSwipeSelect = if (!isCustomizingKeys && key.action == KeyAction.BACKSPACE) stableBackspaceSwipeSelect else { _ -> },
-                                            onBackspaceSwipeCommit = if (!isCustomizingKeys && key.action == KeyAction.BACKSPACE) stableBackspaceSwipeCommit else { _ -> }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Draw-phase-only Bezier Swipe Trail Overlay (zero recomposition per move frame)
-                    SwipeTrailOverlay(
-                        points = activeSwipePoints,
-                        trailTickProvider = { trailTick },
-                        accentColor = theme.accentColor,
-                        modifier = Modifier.matchParentSize()
                     )
+                }
 
-                    // Live Swiped Word Preview Chip
-                    if (isSwiping && !swipePreviewWord.isNullOrBlank()) {
-                        Surface(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = 4.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            color = theme.popupColor.copy(alpha = 0.95f),
-                            shadowElevation = 4.dp
-                        ) {
-                            BasicText(
-                                text = swipePreviewWord,
-                                style = TextStyle(
-                                    color = theme.popupTextColor,
-                                    fontSize = 15.sp,
-                                    fontFamily = GoogleSansText
-                                ),
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
-                            )
-                        }
+                when (keyboardState.inputMode) {
+                    InputMode.TEXT, InputMode.RESIZE -> {
+                        InteractiveKeyGrid(
+                            inputMode = keyboardState.inputMode,
+                            layoutType = keyboardState.layoutType,
+                            shiftState = keyboardState.shiftState,
+                            theme = theme,
+                            horizontalPadding = theme.keyboardMarginHorizontalDp.dp,
+                            isCustomizingKeys = onAnyKeyTapOverride != null,
+                            keyboardGeometry = keyboardGeometry,
+                            swipePreviewWord = swipePreviewWord,
+                            resetSessionEvent = resetSessionEvent,
+                            onKeyPress = handleKeyPress,
+                            onKeyPreviewChanged = handleKeyPreviewChanged,
+                            onEnterOverlayChanged = handleEnterOverlayChanged,
+                            onEnterSwipeUpAction = stableEnterSwipeUpAction,
+                            onCursorMove = stableCursorMove,
+                            onBackspaceSwipeSelect = stableBackspaceSwipeSelect,
+                            onBackspaceSwipeCommit = stableBackspaceSwipeCommit,
+                            onSwipeCommit = stableSwipeCommit,
+                            onSwipeLivePreview = stableSwipeLivePreview
+                        )
                     }
-                }
-            }
-            InputMode.EMOJI -> {
-                EmojiPanel(
-                    keyboardState = keyboardState,
-                    theme = theme,
-                    onEmojiTap = handleEmojiTap,
-                    onEmojiLongPress = { },
-                    onClearFusion = {
-                        keyboardState = keyboardState.copy(selectedFusionEmojis = emptyList())
-                    },
-                    onImageCommit = { url ->
-                        onImageCommit(url)
-                        keyboardState = keyboardState.copy(selectedFusionEmojis = emptyList())
-                    },
-                    onSwitchToAlphabet = {
-                        keyboardState = keyboardState.copy(inputMode = InputMode.TEXT, layoutType = LayoutType.ALPHABET)
-                    },
-                    onBackspace = onBackspace
-                )
-            }
-            InputMode.CLIPBOARD -> {
-                ClipboardPanel(
-                    theme = theme,
-                    onClipTap = { text ->
-                        if (text.startsWith("image://")) {
-                            onSuggestionCommit(text)
-                        } else {
-                            onTextCommit(text)
-                        }
-                        keyboardState = keyboardState.copy(inputMode = InputMode.TEXT, layoutType = LayoutType.ALPHABET)
-                    },
-                    onBackTap = {
-                        keyboardState = keyboardState.copy(inputMode = InputMode.TEXT, layoutType = LayoutType.ALPHABET)
+                    InputMode.EMOJI -> {
+                        EmojiPanel(
+                            keyboardState = keyboardState,
+                            theme = theme,
+                            onEmojiTap = handleEmojiTap,
+                            onEmojiLongPress = { },
+                            onClearFusion = {
+                                keyboardState = keyboardState.copy(selectedFusionEmojis = emptyList())
+                            },
+                            onImageCommit = { url ->
+                                onImageCommit(url)
+                                keyboardState = keyboardState.copy(selectedFusionEmojis = emptyList())
+                            },
+                            onSwitchToAlphabet = {
+                                keyboardState = keyboardState.copy(inputMode = InputMode.TEXT, layoutType = LayoutType.ALPHABET)
+                            },
+                            onBackspace = onBackspace
+                        )
                     }
-                )
-            }
-            InputMode.STICKER -> {
-                val context = androidx.compose.ui.platform.LocalContext.current
-                StickerPanel(
-                    theme = theme,
-                    onSwitchToAlphabet = {
-                        keyboardState = keyboardState.copy(inputMode = InputMode.TEXT, layoutType = LayoutType.ALPHABET)
-                    },
-                    onCreateStickerClick = {
-                        val intent = android.content.Intent(context, com.kiyp.app.StickerPickerActivity::class.java)
-                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                        context.startActivity(intent)
-                    },
-                    onStickerClick = { uri -> onImageCommit(uri.toString()) }
-                )
-            }
-            InputMode.TRANSLATE -> {
-                val rows = when (keyboardState.layoutType) {
-                    LayoutType.ALPHABET -> if (theme.showNumberRow) {
-                        listOf(KeyboardLayouts.numberHeaderRow) + KeyboardLayouts.qwertyRows
-                    } else {
-                        KeyboardLayouts.qwertyRows
-                    }
-                    LayoutType.NUMBERS -> KeyboardLayouts.numberRows
-                    LayoutType.SYMBOLS -> KeyboardLayouts.symbolRows
-                }
-                val keyRowHeight = (theme.keyHeightDp + theme.keySpacingDp).dp
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 9.dp, vertical = 4.dp)
-                ) {
-                    rows.forEach { rowKeys ->
-                        val firstKey = rowKeys.firstOrNull()
-                        val isAlphabet = keyboardState.layoutType == LayoutType.ALPHABET
-                        val rowWidthFraction = when {
-                            isAlphabet && firstKey?.text == "1" -> theme.effectiveNumberRowWidth()
-                            isAlphabet && firstKey?.text == "q" -> theme.effectiveQwertyRowWidth()
-                            isAlphabet && firstKey?.text == "a" -> theme.effectiveAsdfRowWidth()
-                            isAlphabet && firstKey?.action == KeyAction.SHIFT -> theme.effectiveZxcvRowWidth()
-                            firstKey?.action == KeyAction.SWITCH_TO_NUMBERS || firstKey?.action == KeyAction.SWITCH_TO_ALPHABET -> theme.effectiveBottomRowWidth()
-                            else -> 1.0f
-                        }
-                        val isZxcvRow = isAlphabet && firstKey?.action == KeyAction.SHIFT
-                        val adaptiveWeights = remember(rowKeys, theme, isZxcvRow) {
-                            KeyboardLayouts.computeAdaptiveRowWeights(rowKeys, theme, isZxcvRow)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(keyRowHeight),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth(rowWidthFraction)
-                                    .fillMaxHeight()
-                            ) {
-                                rowKeys.forEachIndexed { keyIdx, key ->
-                                    KeyComposable(
-                                        keyData = key,
-                                        shiftState = keyboardState.shiftState,
-                                        theme = theme,
-                                        modifier = Modifier.weight(adaptiveWeights[keyIdx]),
-                                        onKeyPress = handleKeyPress,
-                                        onKeyPreviewChanged = handleKeyPreviewChanged,
-                                        onCursorMove = if (key.action == KeyAction.SPACE) stableCursorMove else { _ -> }
-                                    )
+                    InputMode.CLIPBOARD -> {
+                        ClipboardPanel(
+                            theme = theme,
+                            onClipTap = { text ->
+                                if (text.startsWith("image://")) {
+                                    onSuggestionCommit(text)
+                                } else {
+                                    onTextCommit(text)
                                 }
+                                keyboardState = keyboardState.copy(inputMode = InputMode.TEXT, layoutType = LayoutType.ALPHABET)
+                            },
+                            onBackTap = {
+                                keyboardState = keyboardState.copy(inputMode = InputMode.TEXT, layoutType = LayoutType.ALPHABET)
                             }
-                        }
+                        )
+                    }
+                    InputMode.STICKER -> {
+                        val context = androidx.compose.ui.platform.LocalContext.current
+                        StickerPanel(
+                            theme = theme,
+                            onSwitchToAlphabet = {
+                                keyboardState = keyboardState.copy(inputMode = InputMode.TEXT, layoutType = LayoutType.ALPHABET)
+                            },
+                            onCreateStickerClick = {
+                                val intent = android.content.Intent(context, com.kiyp.app.StickerPickerActivity::class.java)
+                                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                                context.startActivity(intent)
+                            },
+                            onStickerClick = { uri -> onImageCommit(uri.toString()) }
+                        )
+                    }
+                    InputMode.TRANSLATE -> {
+                        InteractiveKeyGrid(
+                            inputMode = InputMode.TRANSLATE,
+                            layoutType = keyboardState.layoutType,
+                            shiftState = keyboardState.shiftState,
+                            theme = theme,
+                            horizontalPadding = 9.dp,
+                            isCustomizingKeys = false,
+                            keyboardGeometry = keyboardGeometry,
+                            swipePreviewWord = null,
+                            resetSessionEvent = resetSessionEvent,
+                            onKeyPress = handleKeyPress,
+                            onKeyPreviewChanged = handleKeyPreviewChanged,
+                            onEnterOverlayChanged = handleEnterOverlayChanged,
+                            onEnterSwipeUpAction = stableEnterSwipeUpAction,
+                            onCursorMove = stableCursorMove,
+                            onBackspaceSwipeSelect = stableBackspaceSwipeSelect,
+                            onBackspaceSwipeCommit = stableBackspaceSwipeCommit,
+                            onSwipeCommit = stableSwipeCommit,
+                            onSwipeLivePreview = stableSwipeLivePreview
+                        )
                     }
                 }
             }
         }
-        } // End of Column
-        } // End of bg Box
-        
-        // Add Resize Overlay ON TOP of everything (Inside root Box)
+
         if (keyboardState.inputMode == InputMode.RESIZE) {
             Box(modifier = Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.5f))) {
-                // Top Drag Handle (Adjust Height)
                 Box(modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
@@ -862,16 +530,13 @@ fun KeyboardView(
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
-                            resizeKeyHeightDp -= (dragAmount.y / 4f)
-                            if (resizeKeyHeightDp < 30f) resizeKeyHeightDp = 30f
-                            if (resizeKeyHeightDp > 120f) resizeKeyHeightDp = 120f
+                            resizeKeyHeightDp = (resizeKeyHeightDp - (dragAmount.y / 4f)).coerceIn(30f, 120f)
                         }
                     }
                 ) {
-                    Box(modifier = Modifier.align(Alignment.Center).width(40.dp).height(4.dp).background(Color.White, androidx.compose.foundation.shape.CircleShape))
+                    Box(modifier = Modifier.align(Alignment.Center).width(40.dp).height(4.dp).background(Color.White, CircleShape))
                 }
-                
-                // Right Drag Handle (Adjust Width)
+
                 Box(modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .fillMaxHeight()
@@ -879,16 +544,13 @@ fun KeyboardView(
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
-                            resizeWidthFraction += (dragAmount.x / 1000f)
-                            if (resizeWidthFraction < 0.5f) resizeWidthFraction = 0.5f
-                            if (resizeWidthFraction > 1.0f) resizeWidthFraction = 1.0f
+                            resizeWidthFraction = (resizeWidthFraction + (dragAmount.x / 1000f)).coerceIn(0.5f, 1.0f)
                         }
                     }
                 ) {
-                    Box(modifier = Modifier.align(Alignment.Center).width(4.dp).height(40.dp).background(Color.White, androidx.compose.foundation.shape.CircleShape))
+                    Box(modifier = Modifier.align(Alignment.Center).width(4.dp).height(40.dp).background(Color.White, CircleShape))
                 }
-                
-                // Left Drag Handle (Adjust Width)
+
                 Box(modifier = Modifier
                     .align(Alignment.CenterStart)
                     .fillMaxHeight()
@@ -896,16 +558,13 @@ fun KeyboardView(
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
-                            resizeWidthFraction -= (dragAmount.x / 1000f)
-                            if (resizeWidthFraction < 0.5f) resizeWidthFraction = 0.5f
-                            if (resizeWidthFraction > 1.0f) resizeWidthFraction = 1.0f
+                            resizeWidthFraction = (resizeWidthFraction - (dragAmount.x / 1000f)).coerceIn(0.5f, 1.0f)
                         }
                     }
                 ) {
-                    Box(modifier = Modifier.align(Alignment.Center).width(4.dp).height(40.dp).background(Color.White, androidx.compose.foundation.shape.CircleShape))
+                    Box(modifier = Modifier.align(Alignment.Center).width(4.dp).height(40.dp).background(Color.White, CircleShape))
                 }
 
-                // Save & Customize Layout Controls
                 val resizeCtx = androidx.compose.ui.platform.LocalContext.current
                 Column(
                     modifier = Modifier.align(Alignment.Center),
@@ -943,29 +602,898 @@ fun KeyboardView(
             }
         }
 
-        // Single in-window key preview bubble (zero WindowManager.addView overhead)
-        activeKeyPreview?.let { preview ->
-            KeyPreviewOverlay(
-                label = preview.label,
-                keyWindowRect = preview.windowRect,
-                rootOffsetInWindow = rootOffsetInWindow,
-                rootWidthPx = rootWidthPx,
-                theme = theme
-            )
+        // Isolated overlay layers: toggling preview or Enter pill NEVER recomposes the key grid
+        KeyPreviewLayer(
+            previewStateHolder = previewStateHolder,
+            rootOffsetInWindow = rootOffsetInWindow,
+            rootWidthPx = rootWidthPx,
+            theme = theme
+        )
+
+        EnterOverlayLayer(
+            overlayHolder = enterOverlayHolder,
+            isInstagram = TextStickerRenderer.isInstagramPackage(targetPackageName),
+            rootOffsetInWindow = rootOffsetInWindow,
+            rootWidthPx = rootWidthPx,
+            theme = theme
+        )
+    }
+}
+
+/**
+ * Shared high-speed multi-touch keyboard grid used by both regular TEXT and TRANSLATE modes.
+ * Runs ONE unified pointer-ID tracker with two-thumb rollover early commit and dead-zone snapping.
+ */
+@Composable
+private fun InteractiveKeyGrid(
+    inputMode: InputMode,
+    layoutType: LayoutType,
+    shiftState: ShiftState,
+    theme: KiypTheme,
+    horizontalPadding: Dp,
+    isCustomizingKeys: Boolean,
+    keyboardGeometry: KeyboardGeometry,
+    swipePreviewWord: String?,
+    resetSessionEvent: Long,
+    onKeyPress: (KeyData) -> Unit,
+    onKeyPreviewChanged: (Boolean, String, Rect?) -> Unit,
+    onEnterOverlayChanged: (Boolean, Boolean, Rect?) -> Unit,
+    onEnterSwipeUpAction: () -> Unit,
+    onCursorMove: (Int) -> Unit,
+    onBackspaceSwipeSelect: (Int) -> Unit,
+    onBackspaceSwipeCommit: (Boolean) -> Unit,
+    onSwipeCommit: (List<Point2D>, ShiftState) -> Unit,
+    onSwipeLivePreview: (List<Point2D>, ShiftState) -> Unit
+) {
+    val rows = remember(layoutType, theme.showNumberRow) {
+        when (layoutType) {
+            LayoutType.ALPHABET -> if (theme.showNumberRow) {
+                listOf(KeyboardLayouts.numberHeaderRow) + KeyboardLayouts.qwertyRows
+            } else {
+                KeyboardLayouts.qwertyRows
+            }
+            LayoutType.NUMBERS -> KeyboardLayouts.numberRows
+            LayoutType.SYMBOLS -> KeyboardLayouts.symbolRows
+        }
+    }
+
+    val keyRowHeight = (theme.keyHeightDp + theme.keySpacingDp).dp
+
+    var gridOffsetInWindow by remember { mutableStateOf(Offset.Zero) }
+    val hitTargetsMap = remember { LinkedHashMap<String, KeyHitTarget>(40) }
+    val hitTargetsList = remember { ArrayList<KeyHitTarget>(40) }
+    val pressedKeyCounts = remember { mutableStateMapOf<String, Int>() }
+    val activeSwipePoints = remember { ArrayList<Offset>(64) }
+    val trailTickHolder = remember { mutableStateOf(0) }
+    val isSwipingHolder = remember { mutableStateOf(false) }
+
+    // Synchronously prune stale targets from previous layouts BEFORE layout passes register new keys
+    remember(rows) {
+        val activeTokens = HashSet<String>(48)
+        for (r in rows) {
+            for (k in r) {
+                activeTokens.add(KeyboardHitTester.keyToken(k))
+            }
+        }
+        hitTargetsMap.keys.retainAll(activeTokens)
+        hitTargetsList.clear()
+        hitTargetsList.addAll(hitTargetsMap.values)
+        pressedKeyCounts.clear()
+        activeTokens
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pressedKeyCounts.clear()
+            activeSwipePoints.clear()
+            trailTickHolder.value = 0
+            isSwipingHolder.value = false
+            onKeyPreviewChanged(false, "", null)
+            onEnterOverlayChanged(false, false, null)
+        }
+    }
+
+    LaunchedEffect(resetSessionEvent) {
+        if (resetSessionEvent > 0L) {
+            pressedKeyCounts.clear()
+            activeSwipePoints.clear()
+            trailTickHolder.value = 0
+            isSwipingHolder.value = false
+        }
+    }
+
+    val currentInputMode by rememberUpdatedState(inputMode)
+    val currentLayoutType by rememberUpdatedState(layoutType)
+    val currentShiftState by rememberUpdatedState(shiftState)
+    val currentTheme by rememberUpdatedState(theme)
+    val currentIsCustomizing by rememberUpdatedState(isCustomizingKeys)
+    val latestOnKeyPress by rememberUpdatedState(onKeyPress)
+    val latestOnKeyPreview by rememberUpdatedState(onKeyPreviewChanged)
+    val latestOnEnterOverlay by rememberUpdatedState(onEnterOverlayChanged)
+    val latestOnEnterSwipeUp by rememberUpdatedState(onEnterSwipeUpAction)
+    val latestOnCursorMove by rememberUpdatedState(onCursorMove)
+    val latestOnBackspaceSwipeSelect by rememberUpdatedState(onBackspaceSwipeSelect)
+    val latestOnBackspaceSwipeCommit by rememberUpdatedState(onBackspaceSwipeCommit)
+    val latestOnSwipeCommit by rememberUpdatedState(onSwipeCommit)
+    val latestOnSwipeLivePreview by rememberUpdatedState(onSwipeLivePreview)
+
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val maxSnapDistancePx = remember(density) { with(density) { 16.dp.toPx() } }
+    val dragUpThresholdPx = remember(density) { with(density) { 26.dp.toPx() } }
+    val maxHorizontalReachPx = remember(density) { with(density) { 88.dp.toPx() } }
+    val trackpadStepPx = remember(density) { with(density) { 11.dp.toPx() } }
+    val backspaceWordStepPx = remember(density) { with(density) { 26.dp.toPx() } }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                val newOffset = coords.positionInWindow()
+                if (newOffset != gridOffsetInWindow) {
+                    gridOffsetInWindow = newOffset
+                    if (hitTargetsMap.isNotEmpty()) {
+                        hitTargetsList.clear()
+                        val entries = hitTargetsMap.entries.toList()
+                        for ((token, target) in entries) {
+                            val wr = target.windowRect
+                            val localRect = Rect(
+                                wr.left - newOffset.x,
+                                wr.top - newOffset.y,
+                                wr.right - newOffset.x,
+                                wr.bottom - newOffset.y
+                            )
+                            val updated = target.copy(gridRect = localRect)
+                            hitTargetsMap[token] = updated
+                            hitTargetsList.add(updated)
+
+                            if (currentLayoutType == LayoutType.ALPHABET &&
+                                target.keyData.action == KeyAction.INPUT_TEXT &&
+                                target.keyData.text.length == 1
+                            ) {
+                                val ch = target.keyData.text[0].lowercaseChar()
+                                if (ch in 'a'..'z') {
+                                    keyboardGeometry.updateKey(ch, localRect.left, localRect.top, localRect.right, localRect.bottom)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .pointerInput(Unit) {
+                coroutineScope {
+                    val scope = this
+
+                    fun incrementPressed(token: String) {
+                        pressedKeyCounts[token] = (pressedKeyCounts[token] ?: 0) + 1
+                    }
+
+                    fun decrementPressed(token: String) {
+                        val cur = pressedKeyCounts[token] ?: 0
+                        if (cur <= 1) {
+                            pressedKeyCounts.remove(token)
+                        } else {
+                            pressedKeyCounts[token] = cur - 1
+                        }
+                    }
+
+                    fun displayLabelFor(key: KeyData, shift: ShiftState, layout: LayoutType): String {
+                        return if (key.action == KeyAction.INPUT_TEXT &&
+                            layout == LayoutType.ALPHABET &&
+                            (shift == ShiftState.UPPER || shift == ShiftState.CAPS_LOCK)
+                        ) {
+                            key.text.uppercase()
+                        } else {
+                            key.text
+                        }
+                    }
+
+                    awaitEachGesture {
+                        val activePointers = LinkedHashMap<Long, ActivePointerSession>(4)
+
+                        while (true) {
+                            val event = awaitPointerEvent(pass = PointerEventPass.Main)
+                            val mode = currentInputMode
+                            if (mode == InputMode.RESIZE) {
+                                activePointers.clear()
+                                pressedKeyCounts.clear()
+                                return@awaitEachGesture
+                            }
+
+                            val layout = currentLayoutType
+                            val shift = currentShiftState
+                            val t = currentTheme
+                            val customizing = currentIsCustomizing
+                            val richGestures = mode == InputMode.TEXT && !customizing
+
+                            for (change in event.changes) {
+                                val pointerId = change.id.value
+
+                                // 1. POINTER DOWN
+                                if (change.changedToDown()) {
+                                    val hit = KeyboardHitTester.findHitTarget(
+                                        x = change.position.x,
+                                        y = change.position.y,
+                                        targets = hitTargetsList,
+                                        maxSnapDistancePx = maxSnapDistancePx
+                                    ) ?: continue
+
+                                    change.consume()
+
+                                    // If a continuous swipe gesture is active on another finger, ignore secondary taps until lift
+                                    val hasActiveSwipe = activePointers.values.any { it.isSwiping }
+                                    if (hasActiveSwipe) {
+                                        continue
+                                    }
+
+                                    // Two-thumb rollover: commit eligible held keys immediately when next finger lands
+                                    if (!customizing) {
+                                        for (other in activePointers.values) {
+                                            if (!other.committedEarly &&
+                                                !other.isSwiping &&
+                                                !other.isTrackpadActive &&
+                                                !other.isBackspaceSwipeActive &&
+                                                !other.isEnterOverlayActive &&
+                                                !other.isLongPressTriggered &&
+                                                other.repeatJob == null &&
+                                                KeyboardHitTester.canEarlyCommitOnRollover(
+                                                    other.initialTarget.keyData.action,
+                                                    hit.keyData.action
+                                                )
+                                            ) {
+                                                other.committedEarly = true
+                                                other.longPressJob?.cancel()
+                                                decrementPressed(other.initialTarget.token)
+                                                latestOnKeyPress(other.initialTarget.keyData)
+                                            }
+                                        }
+                                    }
+
+                                    val session = ActivePointerSession(
+                                        pointerId = pointerId,
+                                        initialTarget = hit,
+                                        downPos = change.position
+                                    )
+                                    activePointers[pointerId] = session
+                                    incrementPressed(hit.token)
+
+                                    FeedbackHelper.playKeyPressFeedback(
+                                        view = view,
+                                        isHapticEnabled = t.isHapticEnabled,
+                                        hapticDurationMs = t.hapticDurationMs,
+                                        isSoundEnabled = t.isSoundEnabled,
+                                        soundVolume = t.soundVolume
+                                    )
+
+                                    if (hit.keyData.action == KeyAction.INPUT_TEXT && !customizing) {
+                                        latestOnKeyPreview(
+                                            true,
+                                            displayLabelFor(hit.keyData, currentShiftState, currentLayoutType),
+                                            hit.windowRect
+                                        )
+                                    }
+
+                                    if (!customizing) {
+                                        when (hit.keyData.action) {
+                                            KeyAction.BACKSPACE -> {
+                                                session.longPressJob = scope.launch {
+                                                    delay(380)
+                                                    if (!session.isBackspaceSwipeActive && !session.committedEarly) {
+                                                        session.isLongPressTriggered = true
+                                                        session.repeatJob = scope.launch {
+                                                            while (true) {
+                                                                latestOnKeyPress(hit.keyData)
+                                                                delay(35)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            KeyAction.ENTER -> {
+                                                if (richGestures) {
+                                                    session.longPressJob = scope.launch {
+                                                        delay(380)
+                                                        if (!session.committedEarly) {
+                                                            session.isEnterOverlayActive = true
+                                                            FeedbackHelper.playKeyPressFeedback(
+                                                                view = view,
+                                                                isHapticEnabled = t.isHapticEnabled,
+                                                                hapticDurationMs = 22,
+                                                                isSoundEnabled = false,
+                                                                soundVolume = 0f
+                                                            )
+                                                            latestOnEnterOverlay(true, false, hit.windowRect)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            KeyAction.INPUT_TEXT -> {
+                                                val hint = hit.keyData.hint
+                                                if (hint != null && !t.showNumberRow) {
+                                                    session.longPressJob = scope.launch {
+                                                        delay(380)
+                                                        if (!session.committedEarly && !session.isSwiping) {
+                                                            session.isLongPressTriggered = true
+                                                            latestOnKeyPreview(true, hint, hit.windowRect)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            else -> {}
+                                        }
+                                    }
+                                    continue
+                                }
+
+                                val session = activePointers[pointerId] ?: continue
+
+                                // 2. POINTER UP OR CANCEL
+                                if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                    activePointers.remove(pointerId)
+                                    session.longPressJob?.cancel()
+                                    val hadRepeatJob = session.repeatJob != null
+                                    session.repeatJob?.cancel()
+
+                                    if (!session.committedEarly && !session.isSwiping) {
+                                        decrementPressed(session.initialTarget.token)
+                                    }
+
+                                    if (session.initialTarget.keyData.action == KeyAction.INPUT_TEXT) {
+                                        val remainingTextSession = activePointers.values.lastOrNull {
+                                            !it.committedEarly &&
+                                                !it.isSwiping &&
+                                                it.initialTarget.keyData.action == KeyAction.INPUT_TEXT
+                                        }
+                                        if (remainingTextSession != null) {
+                                            val hintVal = remainingTextSession.initialTarget.keyData.hint
+                                            val lbl = if (remainingTextSession.isLongPressTriggered &&
+                                                hintVal != null &&
+                                                !t.showNumberRow
+                                            ) {
+                                                hintVal
+                                            } else {
+                                                displayLabelFor(remainingTextSession.initialTarget.keyData, currentShiftState, currentLayoutType)
+                                            }
+                                            latestOnKeyPreview(true, lbl, remainingTextSession.initialTarget.windowRect)
+                                        } else {
+                                            latestOnKeyPreview(false, "", null)
+                                        }
+                                    }
+
+                                    if (!session.committedEarly) {
+                                        if (session.isSwiping) {
+                                            change.consume()
+                                            val path2D = activeSwipePoints.toPoint2DList()
+                                            latestOnSwipeCommit(path2D, shift)
+                                            activeSwipePoints.clear()
+                                            trailTickHolder.value = 0
+                                            isSwipingHolder.value = false
+                                        } else if (session.isTrackpadActive) {
+                                            change.consume()
+                                        } else if (session.isBackspaceSwipeActive) {
+                                            change.consume()
+                                            latestOnBackspaceSwipeCommit(session.backspaceSelectedWords > 0)
+                                        } else if (session.isEnterOverlayActive) {
+                                            latestOnEnterOverlay(false, false, null)
+                                            if (session.isEnterPillHovered) {
+                                                change.consume()
+                                                latestOnEnterSwipeUp()
+                                            }
+                                        } else if (change.changedToUpIgnoreConsumed()) {
+                                            change.consume()
+                                            val key = session.initialTarget.keyData
+                                            if (session.isLongPressTriggered &&
+                                                key.hint != null &&
+                                                key.action == KeyAction.INPUT_TEXT &&
+                                                !t.showNumberRow
+                                            ) {
+                                                latestOnKeyPress(key.copy(text = key.hint, action = KeyAction.INPUT_TEXT))
+                                            } else if (!hadRepeatJob) {
+                                                latestOnKeyPress(key)
+                                            }
+                                        }
+                                    }
+                                    continue
+                                }
+
+                                // 3. POINTER MOVE
+                                val pos = change.position
+                                val dx = pos.x - session.lastPos.x
+                                session.lastPos = pos
+
+                                if (session.committedEarly || customizing) continue
+
+                                when (session.initialTarget.keyData.action) {
+                                    KeyAction.SPACE -> {
+                                        if (!session.isTrackpadActive) {
+                                            val totalDx = pos.x - session.downPos.x
+                                            val threshold = (viewConfiguration.touchSlop * 0.85f).coerceAtLeast(10f)
+                                            if (abs(totalDx) >= threshold) {
+                                                session.isTrackpadActive = true
+                                                session.accumulatedTrackpadDx = totalDx
+                                            }
+                                        } else {
+                                            session.accumulatedTrackpadDx += dx
+                                        }
+
+                                        if (session.isTrackpadActive) {
+                                            change.consume()
+                                            val steps = (session.accumulatedTrackpadDx / trackpadStepPx).toInt()
+                                            if (steps != 0) {
+                                                session.accumulatedTrackpadDx -= steps * trackpadStepPx
+                                                latestOnCursorMove(steps)
+                                                FeedbackHelper.playKeyPressFeedback(
+                                                    view = view,
+                                                    isHapticEnabled = t.isHapticEnabled,
+                                                    hapticDurationMs = 10,
+                                                    isSoundEnabled = false,
+                                                    soundVolume = 0f
+                                                )
+                                            }
+                                        }
+                                    }
+                                    KeyAction.BACKSPACE -> {
+                                        if (richGestures) {
+                                            val totalDx = pos.x - session.downPos.x
+                                            val swipeStartThreshold = viewConfiguration.touchSlop * 1.1f
+                                            if (!session.isBackspaceSwipeActive &&
+                                                session.repeatJob == null &&
+                                                totalDx <= -swipeStartThreshold
+                                            ) {
+                                                session.longPressJob?.cancel()
+                                                session.isBackspaceSwipeActive = true
+                                                FeedbackHelper.playKeyPressFeedback(
+                                                    view = view,
+                                                    isHapticEnabled = t.isHapticEnabled,
+                                                    hapticDurationMs = 18,
+                                                    isSoundEnabled = false,
+                                                    soundVolume = 0f
+                                                )
+                                            }
+
+                                            if (session.isBackspaceSwipeActive) {
+                                                change.consume()
+                                                val targetWords = ((-totalDx - swipeStartThreshold * 0.4f) / backspaceWordStepPx)
+                                                    .toInt()
+                                                    .coerceAtLeast(0)
+                                                if (targetWords != session.backspaceSelectedWords) {
+                                                    session.backspaceSelectedWords = targetWords
+                                                    latestOnBackspaceSwipeSelect(targetWords)
+                                                    FeedbackHelper.playKeyPressFeedback(
+                                                        view = view,
+                                                        isHapticEnabled = t.isHapticEnabled,
+                                                        hapticDurationMs = 12,
+                                                        isSoundEnabled = false,
+                                                        soundVolume = 0f
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    KeyAction.ENTER -> {
+                                        if (session.isEnterOverlayActive) {
+                                            change.consume()
+                                            val deltaY = pos.y - session.downPos.y
+                                            val deltaX = pos.x - session.downPos.x
+                                            val nowHovered = deltaY <= -dragUpThresholdPx && abs(deltaX) <= maxHorizontalReachPx
+                                            if (nowHovered != session.isEnterPillHovered) {
+                                                session.isEnterPillHovered = nowHovered
+                                                latestOnEnterOverlay(true, nowHovered, session.initialTarget.windowRect)
+                                                if (nowHovered) {
+                                                    FeedbackHelper.playKeyPressFeedback(
+                                                        view = view,
+                                                        isHapticEnabled = t.isHapticEnabled,
+                                                        hapticDurationMs = 14,
+                                                        isSoundEnabled = false,
+                                                        soundVolume = 0f
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    KeyAction.INPUT_TEXT -> {
+                                        if (richGestures && layout == LayoutType.ALPHABET) {
+                                            if (!session.isSwiping) {
+                                                val distFromStart = distance(pos, session.downPos)
+                                                val currentHit = KeyboardHitTester.findHitTarget(
+                                                    x = pos.x,
+                                                    y = pos.y,
+                                                    targets = hitTargetsList,
+                                                    maxSnapDistancePx = 0f
+                                                )
+                                                if (KeyboardHitTester.shouldActivateSwipe(
+                                                        startTarget = session.initialTarget,
+                                                        currentTarget = currentHit,
+                                                        distanceFromStartPx = distFromStart,
+                                                        touchSlopPx = viewConfiguration.touchSlop,
+                                                        activePointerCount = activePointers.size
+                                                    )
+                                                ) {
+                                                    session.isSwiping = true
+                                                    session.longPressJob?.cancel()
+                                                    decrementPressed(session.initialTarget.token)
+                                                    latestOnKeyPreview(false, "", null)
+                                                    activeSwipePoints.clear()
+                                                    activeSwipePoints.add(session.downPos)
+                                                    activeSwipePoints.add(pos)
+                                                    isSwipingHolder.value = true
+                                                    trailTickHolder.value++
+                                                }
+                                            }
+
+                                            if (session.isSwiping) {
+                                                change.consume()
+                                                val lastPt = activeSwipePoints.last()
+                                                if (distance(pos, lastPt) >= 4f) {
+                                                    activeSwipePoints.add(pos)
+                                                    trailTickHolder.value++
+
+                                                    val now = System.currentTimeMillis()
+                                                    if (now - session.lastSwipePreviewTimeMs >= 75L && activeSwipePoints.size >= 4) {
+                                                        session.lastSwipePreviewTimeMs = now
+                                                        latestOnSwipeLivePreview(activeSwipePoints.toPoint2DList(), shift)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    else -> {}
+                                }
+                            }
+
+                            // Clean up vanished pointers or full release so activePointers never leaks across stolen touches
+                            if (activePointers.isNotEmpty()) {
+                                if (event.changes.none { it.pressed }) {
+                                    for (stale in activePointers.values) {
+                                        stale.longPressJob?.cancel()
+                                        stale.repeatJob?.cancel()
+                                    }
+                                    activePointers.clear()
+                                    pressedKeyCounts.clear()
+                                    latestOnKeyPreview(false, "", null)
+                                    latestOnEnterOverlay(false, false, null)
+                                } else {
+                                    val iter = activePointers.entries.iterator()
+                                    while (iter.hasNext()) {
+                                        val entry = iter.next()
+                                        val stillPresent = event.changes.any { it.id.value == entry.key }
+                                        if (!stillPresent) {
+                                            entry.value.longPressJob?.cancel()
+                                            entry.value.repeatJob?.cancel()
+                                            decrementPressed(entry.value.initialTarget.token)
+                                            iter.remove()
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (activePointers.isEmpty()) {
+                                if (isSwipingHolder.value) {
+                                    activeSwipePoints.clear()
+                                    trailTickHolder.value = 0
+                                    isSwipingHolder.value = false
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = horizontalPadding, vertical = 4.dp)
+        ) {
+            rows.forEach { rowKeys ->
+                val firstKey = rowKeys.firstOrNull()
+                val isAlphabet = layoutType == LayoutType.ALPHABET
+                val isNumberRow = isAlphabet && firstKey?.text == "1"
+                val isQwertyRow = isAlphabet && firstKey?.text == "q"
+                val isAsdfRow = isAlphabet && firstKey?.text == "a"
+                val isZxcvRow = isAlphabet && firstKey?.action == KeyAction.SHIFT
+                val isBottomRow = firstKey?.action == KeyAction.SWITCH_TO_NUMBERS ||
+                    firstKey?.action == KeyAction.SWITCH_TO_ALPHABET
+
+                val rowWidthFraction = when {
+                    isNumberRow -> theme.effectiveNumberRowWidth()
+                    isQwertyRow -> theme.effectiveQwertyRowWidth()
+                    isAsdfRow -> theme.effectiveAsdfRowWidth()
+                    isZxcvRow -> theme.effectiveZxcvRowWidth()
+                    isBottomRow -> theme.effectiveBottomRowWidth()
+                    else -> 1.0f
+                }
+                val adaptiveWeights = remember(rowKeys, theme, isZxcvRow) {
+                    KeyboardLayouts.computeAdaptiveRowWeights(
+                        rowKeys = rowKeys,
+                        theme = theme,
+                        isAlphabetZxcvRow = isZxcvRow
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(keyRowHeight),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth(rowWidthFraction)
+                            .fillMaxHeight()
+                    ) {
+                        rowKeys.forEachIndexed { keyIdx, key ->
+                            val token = remember(key) { KeyboardHitTester.keyToken(key) }
+                            val isPressedProvider = remember(token) {
+                                { (pressedKeyCounts[token] ?: 0) > 0 }
+                            }
+                            val onPosCallback: (Rect) -> Unit = remember(token, key) {
+                                { windowRect ->
+                                    val localRect = Rect(
+                                        windowRect.left - gridOffsetInWindow.x,
+                                        windowRect.top - gridOffsetInWindow.y,
+                                        windowRect.right - gridOffsetInWindow.x,
+                                        windowRect.bottom - gridOffsetInWindow.y
+                                    )
+                                    val newTarget = KeyHitTarget(key, token, localRect, windowRect)
+                                    val existing = hitTargetsMap[token]
+                                    if (existing == null || existing.gridRect != localRect || existing.keyData != key) {
+                                        hitTargetsMap[token] = newTarget
+                                        hitTargetsList.clear()
+                                        hitTargetsList.addAll(hitTargetsMap.values)
+                                    }
+
+                                    if (currentLayoutType == LayoutType.ALPHABET &&
+                                        key.action == KeyAction.INPUT_TEXT &&
+                                        key.text.length == 1
+                                    ) {
+                                        val ch = key.text[0].lowercaseChar()
+                                        if (ch in 'a'..'z') {
+                                            keyboardGeometry.updateKey(
+                                                char = ch,
+                                                left = localRect.left,
+                                                top = localRect.top,
+                                                right = localRect.right,
+                                                bottom = localRect.bottom
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            KeyComposable(
+                                keyData = key,
+                                shiftState = shiftState,
+                                theme = theme,
+                                isPressedProvider = isPressedProvider,
+                                modifier = Modifier.weight(adaptiveWeights[keyIdx]),
+                                onKeyPositioned = onPosCallback
+                            )
+                        }
+                    }
+                }
+            }
         }
 
-        // Quick Sticker floating pill triggered by holding Enter and sliding upward
-        enterOverlayState?.let { overlay ->
-            EnterFloatingActionOverlay(
-                isHovered = overlay.hovered,
-                isInstagram = TextStickerRenderer.isInstagramPackage(targetPackageName),
-                enterWindowRect = overlay.windowRect,
-                rootOffsetInWindow = rootOffsetInWindow,
-                rootWidthPx = rootWidthPx,
-                theme = theme
+        if (inputMode == InputMode.TEXT) {
+            SwipeTrailOverlay(
+                points = activeSwipePoints,
+                trailTickProvider = { trailTickHolder.value },
+                accentColor = theme.accentColor,
+                modifier = Modifier.matchParentSize()
+            )
+
+            SwipeLivePreviewChipLayer(
+                isSwipingHolder = isSwipingHolder,
+                swipePreviewWord = swipePreviewWord,
+                theme = theme,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 4.dp)
             )
         }
-    } // End of root Box
+    }
+}
+
+@Composable
+private fun TranslatorHeaderStrip(
+    keyboardState: KeyboardState,
+    theme: KiypTheme,
+    onStateChanged: (KeyboardState) -> Unit,
+    onFinishComposing: () -> Unit
+) {
+    val cursorVisible by androidx.compose.runtime.produceState(initialValue = true) {
+        while (true) {
+            delay(500)
+            value = !value
+        }
+    }
+    val isDownloading by TranslationEngine.isDownloadingModel.collectAsState()
+
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+        color = theme.specialKeyColor.copy(alpha = 0.5f),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                var sourceExpanded by remember { mutableStateOf(false) }
+                var targetExpanded by remember { mutableStateOf(false) }
+
+                Box {
+                    androidx.compose.material3.TextButton(onClick = { sourceExpanded = true }) {
+                        androidx.compose.material3.Text(keyboardState.sourceLanguage, color = theme.keyTextColor)
+                    }
+                    androidx.compose.material3.DropdownMenu(expanded = sourceExpanded, onDismissRequest = { sourceExpanded = false }) {
+                        TranslationEngine.availableLanguages.keys.forEach { lang ->
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { androidx.compose.material3.Text(lang) },
+                                onClick = {
+                                    onStateChanged(keyboardState.copy(sourceLanguage = lang))
+                                    sourceExpanded = false
+                                    TranslationEngine.prepareTranslator(lang, keyboardState.targetLanguage)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                IconButton(onClick = {
+                    val newSource = keyboardState.targetLanguage
+                    val newTarget = keyboardState.sourceLanguage
+                    onStateChanged(
+                        keyboardState.copy(
+                            sourceLanguage = newSource,
+                            targetLanguage = newTarget
+                        )
+                    )
+                    TranslationEngine.prepareTranslator(newSource, newTarget)
+                }) {
+                    Icon(Icons.Outlined.SwapHoriz, contentDescription = "Swap", tint = theme.keyTextColor)
+                }
+
+                Box {
+                    androidx.compose.material3.TextButton(onClick = { targetExpanded = true }) {
+                        androidx.compose.material3.Text(keyboardState.targetLanguage, color = theme.keyTextColor)
+                    }
+                    androidx.compose.material3.DropdownMenu(expanded = targetExpanded, onDismissRequest = { targetExpanded = false }) {
+                        TranslationEngine.availableLanguages.keys.forEach { lang ->
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { androidx.compose.material3.Text(lang) },
+                                onClick = {
+                                    onStateChanged(keyboardState.copy(targetLanguage = lang))
+                                    targetExpanded = false
+                                    TranslationEngine.prepareTranslator(keyboardState.sourceLanguage, lang)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (isDownloading) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        modifier = Modifier.size(24.dp).padding(4.dp),
+                        color = theme.accentColor,
+                        strokeWidth = 2.dp
+                    )
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                IconButton(onClick = {
+                    TranslationEngine.cancelPending()
+                    onFinishComposing()
+                    onStateChanged(keyboardState.copy(inputMode = InputMode.TEXT, translatorText = ""))
+                }) {
+                    Icon(Icons.Outlined.Close, contentDescription = "Close", tint = theme.keyTextColor)
+                }
+            }
+
+            val displayText = if (keyboardState.translatorText.isEmpty()) "Translate..." else keyboardState.translatorText
+            val cursorStr = if (cursorVisible) "|" else " "
+
+            androidx.compose.material3.Text(
+                text = displayText + cursorStr,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                color = if (keyboardState.translatorText.isEmpty()) theme.hintColor else theme.keyTextColor,
+                fontSize = androidx.compose.ui.unit.TextUnit(16f, androidx.compose.ui.unit.TextUnitType.Sp),
+                maxLines = 2
+            )
+        }
+    }
+}
+
+@Composable
+private fun SwipeLivePreviewChipLayer(
+    isSwipingHolder: MutableState<Boolean>,
+    swipePreviewWord: String?,
+    theme: KiypTheme,
+    modifier: Modifier = Modifier
+) {
+    if (isSwipingHolder.value && !swipePreviewWord.isNullOrBlank()) {
+        Surface(
+            modifier = modifier,
+            shape = RoundedCornerShape(16.dp),
+            color = theme.popupColor.copy(alpha = 0.95f),
+            shadowElevation = 4.dp
+        ) {
+            BasicText(
+                text = swipePreviewWord,
+                style = TextStyle(
+                    color = theme.popupTextColor,
+                    fontSize = 15.sp,
+                    fontFamily = GoogleSansText
+                ),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun KeyPreviewLayer(
+    previewStateHolder: MutableState<KeyPreviewState?>,
+    rootOffsetInWindow: Offset,
+    rootWidthPx: Int,
+    theme: KiypTheme
+) {
+    val preview = previewStateHolder.value ?: return
+    val density = LocalDensity.current
+    val bubbleWidthPx = with(density) { 52.dp.roundToPx() }
+    val bubbleHeightPx = with(density) { 58.dp.roundToPx() }
+    val gapPx = with(density) { 6.dp.roundToPx() }
+
+    val centerX = ((preview.windowRect.left + preview.windowRect.right) * 0.5f) - rootOffsetInWindow.x
+    val maxX = if (rootWidthPx > bubbleWidthPx) rootWidthPx - bubbleWidthPx else Int.MAX_VALUE
+    val xPx = (centerX - bubbleWidthPx * 0.5f).roundToInt().coerceIn(0, maxX)
+    val yPx = (preview.windowRect.top - rootOffsetInWindow.y - bubbleHeightPx - gapPx).roundToInt().coerceAtLeast(0)
+
+    val shape = remember(theme.cornerRadiusDp) { RoundedCornerShape(theme.cornerRadiusDp.dp) }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .offset { IntOffset(xPx, yPx) }
+            .size(52.dp, 58.dp)
+            .shadow(
+                elevation = 3.dp,
+                shape = shape,
+                ambientColor = Color.Black.copy(alpha = 0.14f),
+                spotColor = Color.Black.copy(alpha = 0.14f)
+            )
+            .background(theme.popupColor, shape)
+    ) {
+        BasicText(
+            text = preview.label,
+            style = TextStyle(
+                color = theme.popupTextColor,
+                fontSize = 26.sp,
+                fontFamily = GoogleSansText,
+                fontWeight = FontWeight.Thin
+            )
+        )
+    }
+}
+
+@Composable
+private fun EnterOverlayLayer(
+    overlayHolder: MutableState<EnterActionOverlayState?>,
+    isInstagram: Boolean,
+    rootOffsetInWindow: Offset,
+    rootWidthPx: Int,
+    theme: KiypTheme
+) {
+    val overlay = overlayHolder.value ?: return
+    EnterFloatingActionOverlay(
+        isHovered = overlay.hovered,
+        isInstagram = isInstagram,
+        enterWindowRect = overlay.windowRect,
+        rootOffsetInWindow = rootOffsetInWindow,
+        rootWidthPx = rootWidthPx,
+        theme = theme
+    )
 }
 
 @Composable
@@ -1076,50 +1604,6 @@ private fun SwipeTrailOverlay(
                 width = 5.dp.toPx(),
                 cap = StrokeCap.Round,
                 join = StrokeJoin.Round
-            )
-        )
-    }
-}
-
-@Composable
-private fun KeyPreviewOverlay(
-    label: String,
-    keyWindowRect: Rect,
-    rootOffsetInWindow: Offset,
-    rootWidthPx: Int,
-    theme: KiypTheme
-) {
-    val density = LocalDensity.current
-    val bubbleWidthPx = with(density) { 52.dp.roundToPx() }
-    val bubbleHeightPx = with(density) { 58.dp.roundToPx() }
-    val gapPx = with(density) { 6.dp.roundToPx() }
-
-    val centerX = ((keyWindowRect.left + keyWindowRect.right) * 0.5f) - rootOffsetInWindow.x
-    val maxX = if (rootWidthPx > bubbleWidthPx) rootWidthPx - bubbleWidthPx else Int.MAX_VALUE
-    val xPx = (centerX - bubbleWidthPx * 0.5f).roundToInt().coerceIn(0, maxX)
-    val yPx = (keyWindowRect.top - rootOffsetInWindow.y - bubbleHeightPx - gapPx).roundToInt().coerceAtLeast(0)
-
-    val shape = remember(theme.cornerRadiusDp) { RoundedCornerShape(theme.cornerRadiusDp.dp) }
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .offset { IntOffset(xPx, yPx) }
-            .size(52.dp, 58.dp)
-            .shadow(
-                elevation = 3.dp,
-                shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.14f),
-                spotColor = Color.Black.copy(alpha = 0.14f)
-            )
-            .background(theme.popupColor, shape)
-    ) {
-        BasicText(
-            text = label,
-            style = TextStyle(
-                color = theme.popupTextColor,
-                fontSize = 26.sp,
-                fontFamily = GoogleSansText,
-                fontWeight = FontWeight.Thin
             )
         )
     }

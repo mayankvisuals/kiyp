@@ -1,5 +1,7 @@
 package com.kiyp.app.ui
 
+import androidx.compose.runtime.Immutable
+
 enum class ShiftState {
     LOWER, UPPER, CAPS_LOCK
 }
@@ -12,6 +14,7 @@ enum class InputMode {
     TEXT, EMOJI, STICKER, TRANSLATE, CLIPBOARD, RESIZE
 }
 
+@Immutable
 data class KeyboardState(
     val shiftState: ShiftState = ShiftState.LOWER,
     val layoutType: LayoutType = LayoutType.ALPHABET,

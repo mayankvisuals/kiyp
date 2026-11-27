@@ -5,29 +5,35 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.unit.sp
-import androidx.compose.runtime.*
-import com.kiyp.app.theme.KiypTheme
-import com.kiyp.app.theme.GoogleSansText
-import androidx.compose.ui.text.font.FontWeight
-
 import com.kiyp.app.data.translate.TranslationEngine
-import androidx.compose.foundation.lazy.itemsIndexed
+import com.kiyp.app.theme.GoogleSansText
+import com.kiyp.app.theme.KiypTheme
+
+@Immutable
+data class SuggestionStripData(
+    val items: List<String>
+)
 
 @Composable
 fun KeyboardToolbar(
     keyboardState: KeyboardState,
+    suggestionsData: SuggestionStripData,
     theme: KiypTheme,
     latestClip: String? = null,
     hasText: Boolean = false,
@@ -35,24 +41,23 @@ fun KeyboardToolbar(
     onSuggestionCommit: (String) -> Unit
 ) {
     val currentMode = keyboardState.inputMode
-    val suggestions = keyboardState.suggestions
-    val isDownloading by TranslationEngine.isDownloadingModel.collectAsState()
-    // Automatically manage expanded state based on typing status and smart clip arrival
+    val suggestions = suggestionsData.items
     var userToggledExpanded by remember { mutableStateOf<Boolean?>(null) }
     val isComposing = hasText || latestClip != null
-    
+
     val isExpanded = if (userToggledExpanded != null) {
         userToggledExpanded!!
     } else {
-        !isComposing // Default to open toolbar when not composing
+        !isComposing
     }
-    
-    // Reset manual toggle when typing state or clip arrival changes
+
     LaunchedEffect(latestClip, hasText) {
         userToggledExpanded = null
     }
 
-    val shape = RoundedCornerShape(theme.toolbarCornerRadiusDp.dp)
+    val shape = remember(theme.toolbarCornerRadiusDp) {
+        RoundedCornerShape(theme.toolbarCornerRadiusDp.dp)
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -80,7 +85,7 @@ fun KeyboardToolbar(
                 contentScale = androidx.compose.ui.layout.ContentScale.Crop
             )
         }
-        
+
         Row(
             modifier = Modifier
                 .fillMaxSize()
@@ -88,103 +93,99 @@ fun KeyboardToolbar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-        ToolbarIcon(
-            customIcon = { tint ->
-                val swapProgress by androidx.compose.animation.core.animateFloatAsState(
-                    targetValue = if (isExpanded) 1f else 0f, 
-                    animationSpec = androidx.compose.animation.core.tween(300)
-                )
-                androidx.compose.foundation.Canvas(modifier = Modifier.size(24.dp)) {
-                    val cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.9f.dp.toPx(), 2.9f.dp.toPx())
-                    val w = 9.0f.dp.toPx()
-                    val h = 5.8f.dp.toPx()
-                    
-                    val xL = 2f.dp.toPx()
-                    val xR = 13f.dp.toPx()
-                    val yT = 2f.dp.toPx()
-                    val yM = 9.1f.dp.toPx()
-                    val yB = 16.2f.dp.toPx()
+            ToolbarIcon(
+                customIcon = { tint ->
+                    val swapProgress by androidx.compose.animation.core.animateFloatAsState(
+                        targetValue = if (isExpanded) 1f else 0f,
+                        animationSpec = androidx.compose.animation.core.tween(240),
+                        label = "toolbarSwap"
+                    )
+                    androidx.compose.foundation.Canvas(modifier = Modifier.size(24.dp)) {
+                        val cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.9f.dp.toPx(), 2.9f.dp.toPx())
+                        val w = 9.0f.dp.toPx()
+                        val h = 5.8f.dp.toPx()
 
-                    fun lerp(start: Float, stop: Float, fraction: Float): Float {
-                        return start + (stop - start) * fraction
+                        val xL = 2f.dp.toPx()
+                        val xR = 13f.dp.toPx()
+                        val yT = 2f.dp.toPx()
+                        val yM = 9.1f.dp.toPx()
+                        val yB = 16.2f.dp.toPx()
+
+                        fun lerp(start: Float, stop: Float, fraction: Float): Float = start + (stop - start) * fraction
+
+                        val tlX = lerp(xL, xR, swapProgress)
+                        val tlY = lerp(yT, yB, swapProgress)
+                        val brX = lerp(xR, xL, swapProgress)
+                        val brY = lerp(yB, yT, swapProgress)
+
+                        val trX = lerp(xR, xL, swapProgress)
+                        val trY = lerp(yT, yB, swapProgress)
+                        val blX = lerp(xL, xR, swapProgress)
+                        val blY = lerp(yB, yT, swapProgress)
+
+                        val mlX = lerp(xL, xR, swapProgress)
+                        val mrX = lerp(xR, xL, swapProgress)
+
+                        drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(tlX, tlY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
+                        drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(trX, trY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
+                        drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(mlX, yM), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
+                        drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(mrX, yM), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
+                        drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(blX, blY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
+                        drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(brX, brY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
                     }
+                },
+                isSelected = isExpanded,
+                theme = theme
+            ) { userToggledExpanded = !isExpanded }
 
-                    // Swap 1 (Top-Left <-> Bottom-Right)
-                    val tlX = lerp(xL, xR, swapProgress)
-                    val tlY = lerp(yT, yB, swapProgress)
-                    val brX = lerp(xR, xL, swapProgress)
-                    val brY = lerp(yB, yT, swapProgress)
+            if (isExpanded) {
+                ToolbarIcon(
+                    icon = Icons.Outlined.ContentPaste,
+                    isSelected = currentMode == InputMode.CLIPBOARD,
+                    theme = theme
+                ) { onStateChanged(keyboardState.copy(inputMode = InputMode.CLIPBOARD)) }
 
-                    // Swap 2 (Top-Right <-> Bottom-Left)
-                    val trX = lerp(xR, xL, swapProgress)
-                    val trY = lerp(yT, yB, swapProgress)
-                    val blX = lerp(xL, xR, swapProgress)
-                    val blY = lerp(yB, yT, swapProgress)
+                ToolbarIcon(
+                    icon = Icons.Outlined.StickyNote2,
+                    isSelected = currentMode == InputMode.STICKER,
+                    theme = theme
+                ) { onStateChanged(keyboardState.copy(inputMode = InputMode.STICKER)) }
 
-                    // Swap 3 (Mid-Left <-> Mid-Right)
-                    val mlX = lerp(xL, xR, swapProgress)
-                    val mlY = yM
-                    val mrX = lerp(xR, xL, swapProgress)
-                    val mrY = yM
-
-                    drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(tlX, tlY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
-                    drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(trX, trY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
-                    drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(mlX, mlY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
-                    drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(mrX, mrY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
-                    drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(blX, blY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
-                    drawRoundRect(color = tint, topLeft = androidx.compose.ui.geometry.Offset(brX, brY), size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = cornerRadius)
+                ToolbarIcon(
+                    icon = Icons.Outlined.Translate,
+                    isSelected = currentMode == InputMode.TRANSLATE,
+                    theme = theme
+                ) {
+                    onStateChanged(keyboardState.copy(inputMode = InputMode.TRANSLATE))
+                    TranslationEngine.prepareTranslator(keyboardState.sourceLanguage, keyboardState.targetLanguage)
                 }
-            },
-            isSelected = isExpanded,
-            theme = theme
-        ) { userToggledExpanded = !isExpanded }
-        
-        if (isExpanded) {
-            ToolbarIcon(
-                icon = Icons.Outlined.ContentPaste,
-                isSelected = currentMode == InputMode.CLIPBOARD,
-                theme = theme
-            ) { onStateChanged(keyboardState.copy(inputMode = InputMode.CLIPBOARD)) }
-            
-            ToolbarIcon(
-                icon = Icons.Outlined.StickyNote2,
-                isSelected = currentMode == InputMode.STICKER,
-                theme = theme
-            ) { onStateChanged(keyboardState.copy(inputMode = InputMode.STICKER)) }
-            
-            ToolbarIcon(
-                icon = Icons.Outlined.Translate,
-                isSelected = currentMode == InputMode.TRANSLATE,
-                theme = theme
-            ) { 
-                onStateChanged(keyboardState.copy(inputMode = InputMode.TRANSLATE))
-                TranslationEngine.prepareTranslator(keyboardState.sourceLanguage, keyboardState.targetLanguage)
-            }
-            
-            ToolbarIcon(
-                icon = Icons.Outlined.OpenWith,
-                isSelected = currentMode == InputMode.RESIZE,
-                theme = theme
-            ) { onStateChanged(keyboardState.copy(inputMode = InputMode.RESIZE)) }
-            
-            val context = androidx.compose.ui.platform.LocalContext.current
-            ToolbarIcon(
-                icon = Icons.Outlined.Settings,
-                isSelected = false,
-                theme = theme
-            ) { 
-                val intent = android.content.Intent(context, com.kiyp.app.MainActivity::class.java).apply {
-                    flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK
+
+                ToolbarIcon(
+                    icon = Icons.Outlined.OpenWith,
+                    isSelected = currentMode == InputMode.RESIZE,
+                    theme = theme
+                ) { onStateChanged(keyboardState.copy(inputMode = InputMode.RESIZE)) }
+
+                val context = androidx.compose.ui.platform.LocalContext.current
+                ToolbarIcon(
+                    icon = Icons.Outlined.Settings,
+                    isSelected = false,
+                    theme = theme
+                ) {
+                    val intent = android.content.Intent(context, com.kiyp.app.MainActivity::class.java).apply {
+                        flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK
+                    }
+                    context.startActivity(intent)
                 }
-                context.startActivity(intent)
-            }
-        } else {
-            androidx.compose.foundation.lazy.LazyRow(
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (latestClip != null) {
-                    item {
+            } else {
+                // Static fixed-slot suggestion strip (zero LazyRow subcomposition overhead)
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (latestClip != null) {
                         val isImage = latestClip.startsWith("image://")
                         Surface(
                             modifier = Modifier
@@ -210,11 +211,13 @@ fun KeyboardToolbar(
                                         contentScale = androidx.compose.ui.layout.ContentScale.Crop
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
+                                    BasicText(
                                         text = "Screenshot",
-                                        color = theme.keyTextColor,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium
+                                        style = TextStyle(
+                                            color = theme.keyTextColor,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
                                     )
                                 } else {
                                     Icon(
@@ -224,48 +227,54 @@ fun KeyboardToolbar(
                                         tint = theme.keyTextColor
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = if (latestClip.length > 20) latestClip.take(20) + "..." else latestClip,
-                                        color = theme.keyTextColor,
-                                        fontSize = 14.sp
+                                    BasicText(
+                                        text = if (latestClip.length > 18) latestClip.take(18) + "..." else latestClip,
+                                        style = TextStyle(
+                                            color = theme.keyTextColor,
+                                            fontSize = 14.sp
+                                        ),
+                                        maxLines = 1
                                     )
                                 }
                             }
                         }
-                        Box(modifier = Modifier.height(24.dp).width(1.dp).background(theme.dividerColor))
+                        Box(modifier = Modifier.height(22.dp).width(1.dp).background(theme.dividerColor))
                     }
-                }
-                
-                itemsIndexed(
-                    items = suggestions,
-                    key = { index, sugg -> "${index}_$sugg" }
-                ) { index, sugg ->
-                    if (sugg.isNotEmpty()) {
-                        SuggestionItem(sugg, theme) { onSuggestionCommit(sugg) }
-                        if (index < suggestions.size - 1) {
-                            Box(modifier = Modifier.height(24.dp).width(1.dp).background(theme.dividerColor))
+
+                    val maxSlots = if (latestClip != null) 3 else 4
+                    val visibleCount = suggestions.size.coerceAtMost(maxSlots)
+                    for (index in 0 until visibleCount) {
+                        val sugg = suggestions[index]
+                        if (sugg.isNotEmpty()) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clickable { onSuggestionCommit(sugg) }
+                                    .padding(horizontal = 4.dp)
+                            ) {
+                                BasicText(
+                                    text = sugg,
+                                    style = TextStyle(
+                                        color = theme.keyTextColor,
+                                        fontSize = 15.sp,
+                                        fontFamily = GoogleSansText,
+                                        fontWeight = if (index == 0) FontWeight.Medium else FontWeight.Thin,
+                                        textAlign = TextAlign.Center
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (index < visibleCount - 1) {
+                                Box(modifier = Modifier.height(22.dp).width(1.dp).background(theme.dividerColor))
+                            }
                         }
                     }
                 }
             }
         }
-    }
-}
-}
-
-
-
-@Composable
-fun SuggestionItem(text: String, theme: KiypTheme, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    TextButton(onClick = onClick, modifier = modifier) {
-        Text(
-            text = text,
-            color = theme.keyTextColor,
-            fontSize = 16.sp,
-            fontFamily = GoogleSansText,
-            fontWeight = FontWeight.Thin,
-            maxLines = 1
-        )
     }
 }
 

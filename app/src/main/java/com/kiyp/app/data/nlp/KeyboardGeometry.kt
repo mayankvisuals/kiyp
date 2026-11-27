@@ -1,5 +1,6 @@
 package com.kiyp.app.data.nlp
 
+import androidx.compose.runtime.Stable
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.hypot
 
@@ -26,6 +27,7 @@ data class KeyRect(
  * Tracks real-time QWERTY key coordinates (in local keyboard-grid space) and provides
  * normalized spatial distances for both tap autocorrect and gesture swipe decoding.
  */
+@Stable
 class KeyboardGeometry {
     private val keyRects = ConcurrentHashMap<Char, KeyRect>()
     @Volatile

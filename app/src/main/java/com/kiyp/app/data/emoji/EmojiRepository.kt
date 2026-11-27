@@ -3,12 +3,14 @@ package com.kiyp.app.data.emoji
 import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.InputStreamReader
 
 object EmojiRepository {
+    private val loadMutex = Mutex()
     var allEmojis: List<EmojiItem> = emptyList()
         private set
     
@@ -38,12 +40,14 @@ object EmojiRepository {
 
     suspend fun loadEmojis(context: Context) = withContext(Dispatchers.IO) {
         if (_isLoadedState.value) return@withContext
-        try {
-            val inputStream = context.assets.open("emoji.json")
-            val reader = InputStreamReader(inputStream)
-            val type = object : TypeToken<List<EmojiItem>>() {}.type
-            allEmojis = Gson().fromJson(reader, type)
-            reader.close()
+        loadMutex.withLock {
+            if (_isLoadedState.value) return@withContext
+            try {
+                val inputStream = context.assets.open("emoji.json")
+                val reader = InputStreamReader(inputStream)
+                // Use concrete Array class instead of TypeToken so R8 Full Mode never loses type info
+                allEmojis = Gson().fromJson(reader, Array<EmojiItem>::class.java)?.toList() ?: emptyList()
+                reader.close()
             
             // Organize into categories
             val grouped = allEmojis.groupBy { it.category ?: "Other" }
@@ -109,14 +113,15 @@ object EmojiRepository {
                     }
                 }
             }
-            precomputedGridItems = flatItems
-            precomputedItemToTab = tabMapping.toIntArray()
-            precomputedTabNames = tabNames
+                precomputedGridItems = flatItems
+                precomputedItemToTab = tabMapping.toIntArray()
+                precomputedTabNames = tabNames
 
-            isLoaded = true
-            Log.d("EmojiRepository", "Loaded ${allEmojis.size} emojis successfully.")
-        } catch (e: Exception) {
-            Log.e("EmojiRepository", "Error loading emojis", e)
+                isLoaded = true
+                Log.d("EmojiRepository", "Loaded ${allEmojis.size} emojis successfully.")
+            } catch (e: Exception) {
+                Log.e("EmojiRepository", "Error loading emojis", e)
+            }
         }
     }
 
